@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'unsafe-inline'; img-src 'self' file: data: blob:; media-src blob:; frame-src 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>经历</title>
   <style>
@@ -151,7 +152,7 @@
 <body>
   <main>
     <section class="view active" id="home-view">
-      <div class="mobile-brand"><img src="logo.png" alt="MyArchive logo"><strong>MyArchive</strong></div>
+      <div class="mobile-brand"><img src="logo.png" alt="MyArchive logo"><strong>MyArchive</strong><button class="secondary-button" id="archive-access" type="button" style="margin-left:auto">访问码</button></div>
       <h1 class="home-title">把今天的经历，<br>留给未来的自己。</h1>
       <p class="home-subtitle">今天留下的每一道轨迹，都会在未来重新照亮你。</p>
       <button class="record-hero" data-go="record"><span class="hero-icon">＋</span><span><strong>开始记录</strong><span>语音 / 文字 / 上传</span></span><b class="arrow">›</b></button>
@@ -200,165 +201,8 @@
   </nav>
   <div id="toast" class="toast" role="status"></div>
 
+  <script src="archive-proxy.js"></script>
   <script src="mobile-ai.js"></script>
   <script src="mobile-app.js"></script>
-  <script>
-    (function () {
-      'use strict';
-      if (window.MyArchiveMobileApp) { window.MyArchiveMobileApp.start(); return; }
-      var RECORDS_KEY = 'ji-records-v1';
-      var NOTES_KEY = 'ji-notes-v1';
-      var currentView = 'home';
-      var voiceTargetId = '';
-      var toastTimer;
-      var cloud = { url:'', key:'', configured:false, online:false, syncing:false };
-
-      function read(key) { try { var value = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(value) ? value : []; } catch (_) { return []; } }
-      function write(key, value) { localStorage.setItem(key, JSON.stringify(value)); }
-      function records() { return read(RECORDS_KEY).sort(function (a,b) { return Date.parse(b.createdAt || b.date || 0) - Date.parse(a.createdAt || a.date || 0); }); }
-      function notes() { return read(NOTES_KEY).sort(function (a,b) { return Date.parse(b.createdAt || b.date || 0) - Date.parse(a.createdAt || a.date || 0); }); }
-      function esc(value) { return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) { return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[ch]; }); }
-      function dateText(value) { if (!value) return '时间待补充'; var date = new Date(value.length === 10 ? value + 'T00:00:00' : value); return isNaN(date.getTime()) ? value : date.toLocaleDateString('zh-CN', { month:'long', day:'numeric' }); }
-      function timeText(value) { var date = new Date(value || Date.now()); return isNaN(date.getTime()) ? '' : date.toLocaleString('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false }); }
-      function showToast(message) { var box = document.getElementById('toast'); box.textContent = message; box.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(function () { box.classList.remove('show'); }, 2400); }
-
-      function configureCloud() {
-        try {
-          var raw = window.AndroidBridge && window.AndroidBridge.getSupabaseConfig ? window.AndroidBridge.getSupabaseConfig() : '';
-          var config = raw ? JSON.parse(raw) : {};
-          cloud.url = String(config.url || '').replace(/\/$/, '');
-          cloud.key = String(config.key || '');
-          cloud.configured = Boolean(cloud.url && cloud.key);
-        } catch (_) {
-          cloud.configured = false;
-        }
-      }
-      async function cloudRequest(path, options) {
-        if (!cloud.configured) throw new Error('Supabase 尚未配置');
-        var request = options || {};
-        var headers = Object.assign({ apikey:cloud.key, Authorization:'Bearer ' + cloud.key, Accept:'application/json' }, request.headers || {});
-        if (request.body != null) headers['Content-Type'] = 'application/json';
-        var response = await fetch(cloud.url + '/rest/v1/' + path, Object.assign({}, request, { headers:headers }));
-        var text = await response.text();
-        var data = null;
-        try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
-        if (!response.ok) throw new Error((data && data.message) || ('HTTP ' + response.status));
-        return data;
-      }
-      function validCloudDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? String(value) : null; }
-      function recordToCloudRow(record) {
-        return { id:String(record.id), title:String(record.title || ''), category:String(record.category || ''), occurred_on:validCloudDate(record.date || record.occurredOn), description:String(record.description || ''), ai_description:String(record.aiDescription || ''), keywords:Array.isArray(record.keywords) ? record.keywords.map(String) : [], uncertainties:Array.isArray(record.uncertainties) ? record.uncertainties.map(String) : [], files:Array.isArray(record.files) ? record.files : [], photos:Array.isArray(record.photos) ? record.photos : [], needs_date:Boolean(record.needsDate), created_via:record.createdVia ? String(record.createdVia) : 'mobile', created_at:new Date(record.createdAt || Date.now()).toISOString() };
-      }
-      function noteToCloudRow(note) { return { id:String(note.id), content:String(note.content || note.text || '').trim(), note_date:validCloudDate(note.date), created_at:new Date(note.createdAt || Date.now()).toISOString() }; }
-      function cloudRowToRecord(row) { return { id:row.id, title:row.title || '', category:row.category || '', date:row.occurred_on || '', description:row.description || '', aiDescription:row.ai_description || '', keywords:Array.isArray(row.keywords) ? row.keywords : [], uncertainties:Array.isArray(row.uncertainties) ? row.uncertainties : [], files:Array.isArray(row.files) ? row.files : [], photos:Array.isArray(row.photos) ? row.photos : [], createdAt:row.created_at, needsDate:Boolean(row.needs_date), ...(row.created_via ? { createdVia:row.created_via } : {}) }; }
-      function cloudRowToNote(row) { return { id:row.id, content:row.content || '', date:row.note_date || '', createdAt:row.created_at }; }
-      async function upsertCloud(collection, item) {
-        var row = collection === 'records' ? recordToCloudRow(item) : noteToCloudRow(item);
-        if (collection === 'notes' && !row.content) throw new Error('随手记内容不能为空');
-        await cloudRequest(collection + '?on_conflict=id', { method:'POST', headers:{ Prefer:'resolution=merge-duplicates,return=minimal' }, body:JSON.stringify([row]) });
-        cloud.online = true;
-      }
-      async function readCloudCollections() {
-        var result = await Promise.all([cloudRequest('records?select=*&order=created_at.desc'), cloudRequest('notes?select=*&order=created_at.desc')]);
-        return { records:(result[0] || []).map(cloudRowToRecord), notes:(result[1] || []).map(cloudRowToNote) };
-      }
-      async function syncFromCloud() {
-        if (!cloud.configured || cloud.syncing) return;
-        cloud.syncing = true;
-        var localRecords = records(), localNotes = notes();
-        try {
-          var remote = await readCloudCollections();
-          var remoteRecordIds = new Set(remote.records.map(function (item) { return String(item.id); }));
-          var remoteNoteIds = new Set(remote.notes.map(function (item) { return String(item.id); }));
-          var localOnlyRecords = localRecords.filter(function (item) { return !remoteRecordIds.has(String(item.id)); });
-          var localOnlyNotes = localNotes.filter(function (item) { return !remoteNoteIds.has(String(item.id)); });
-          await Promise.all(localOnlyRecords.map(function (item) { return upsertCloud('records', item); }).concat(localOnlyNotes.map(function (item) { return upsertCloud('notes', item); })));
-          write(RECORDS_KEY, remote.records.concat(localOnlyRecords));
-          write(NOTES_KEY, remote.notes.concat(localOnlyNotes));
-          cloud.online = true;
-          render();
-          showToast(localOnlyRecords.length || localOnlyNotes.length ? '云端已连接，本机数据已同步' : '云端数据已同步');
-        } catch (error) {
-          cloud.online = false;
-          showToast('云端暂时不可用，已保留本机数据');
-        } finally {
-          cloud.syncing = false;
-        }
-      }
-      function recordCard(record) { return '<article class="record-card"><span class="record-dot"></span><div class="record-card-main"><strong class="record-card-title">' + esc(record.title || '未命名经历') + '</strong><div class="record-card-meta"><span>' + esc(dateText(record.date || record.occurredOn)) + '</span><span>·</span><span>' + esc(record.category || '未分类') + '</span></div><p class="record-card-desc">' + esc(record.description || '') + '</p></div></article>'; }
-      function noteCard(note) { return '<article class="note-card"><p>' + esc(note.content || note.text || '') + '</p><time>' + esc(timeText(note.createdAt || note.date)) + '</time></article>'; }
-      function render() {
-        var allRecords = records(), allNotes = notes(), now = new Date(), month = now.getFullYear() + '-' + String(now.getMonth()+1).padStart(2, '0');
-        var recordCount = document.getElementById('record-count'); if (recordCount) recordCount.textContent = allRecords.length;
-        var noteCount = document.getElementById('note-count'); if (noteCount) noteCount.textContent = allNotes.length;
-        var monthCount = document.getElementById('month-count'); if (monthCount) monthCount.textContent = allRecords.filter(function (item) { return String(item.createdAt || '').slice(0,7) === month; }).length;
-        var homeRecords = document.getElementById('home-record-list'); if (homeRecords) homeRecords.innerHTML = allRecords.slice(0,3).map(recordCard).join('') || '<div class="empty">还没有经历记录，从今天开始留下一段。</div>';
-        document.getElementById('notes-list').innerHTML = allNotes.map(noteCard).join('') || '<div class="empty">还没有随手记，想到什么就写下来。</div>';
-        document.getElementById('notes-total').textContent = allNotes.length ? allNotes.length + ' 条' : '';
-        document.getElementById('library-records').innerHTML = allRecords.map(recordCard).join('') || '<div class="empty">还没有经历记录。</div>';
-        document.getElementById('library-notes').innerHTML = allNotes.map(noteCard).join('') || '<div class="empty">还没有随手记。</div>';
-      }
-      function go(view) {
-        currentView = view;
-        document.querySelectorAll('.view').forEach(function (item) { item.classList.toggle('active', item.id === view + '-view'); });
-        document.querySelectorAll('.nav-item').forEach(function (item) { item.classList.toggle('active', item.dataset.go === view); });
-        if (view === 'record' && !document.getElementById('record-date').value) document.getElementById('record-date').value = new Date().toISOString().slice(0,10);
-        render(); window.scrollTo(0, 0);
-      }
-      function saveNote(inputId, statusId) {
-        var input = document.getElementById(inputId), content = input.value.trim();
-        if (!content) { showToast('先写下一点内容吧'); input.focus(); return; }
-        var item = { id:'note-mobile-' + Date.now(), content:content, createdAt:new Date().toISOString() };
-        var list = notes(); list.unshift(item); write(NOTES_KEY, list); input.value = ''; document.getElementById(statusId).textContent = '已保存到你的随手记'; render();
-        upsertCloud('notes', item).then(function () { showToast('随手记已保存到云端'); }).catch(function () { showToast('随手记已保存到本机，云端暂不可用'); });
-      }
-      var attachmentDbPromise;
-      function openAttachmentDb() {
-        if (attachmentDbPromise) return attachmentDbPromise;
-        attachmentDbPromise = new Promise(function (resolve, reject) {
-          var request = indexedDB.open('ji-media-v1', 1);
-          request.onupgradeneeded = function () { if (!request.result.objectStoreNames.contains('uploads')) request.result.createObjectStore('uploads', { keyPath:'id' }); };
-          request.onsuccess = function () { resolve(request.result); };
-          request.onerror = function () { reject(request.error); };
-        });
-        return attachmentDbPromise;
-      }
-      async function storeAttachment(file) {
-        var item = { id:'media-' + Date.now() + '-' + Math.random().toString(36).slice(2,8), name:file.name, type:file.type || 'application/octet-stream', size:file.size, blob:file };
-        var db = await openAttachmentDb();
-        await new Promise(function (resolve, reject) { var tx = db.transaction('uploads', 'readwrite'); tx.objectStore('uploads').put(item); tx.oncomplete = resolve; tx.onerror = function () { reject(tx.error); }; });
-        return { id:item.id, name:item.name, type:item.type, size:item.size };
-      }
-      function attachmentSize(size) { var value = Number(size || 0); if (value < 1024) return value + ' B'; if (value < 1024 * 1024) return Math.round(value / 1024) + ' KB'; return (value / 1024 / 1024).toFixed(1) + ' MB'; }
-      function renderPendingAttachments() {
-        var photoInput = document.getElementById('record-photos'), fileInput = document.getElementById('record-files'), list = document.getElementById('record-attachment-list');
-        if (!photoInput || !fileInput || !list) return;
-        var files = Array.from(photoInput.files || []).concat(Array.from(fileInput.files || []));
-        list.innerHTML = files.map(function (file) { return '<div class="attachment-chip"><span>' + (file.type && file.type.indexOf('image/') === 0 ? '▧' : '▤') + '</span><strong>' + esc(file.name) + '</strong><span>' + attachmentSize(file.size) + '</span></div>'; }).join('');
-      }
-      function startVoice(targetId) {
-        voiceTargetId = targetId; var button = document.querySelector('[data-voice-target="' + targetId + '"]'); if (button) button.classList.add('recording');
-        if (window.AndroidBridge && window.AndroidBridge.startVoiceInput) { window.AndroidBridge.startVoiceInput(); return; }
-        if (window.SpeechRecognition || window.webkitSpeechRecognition) { var Recognition = window.SpeechRecognition || window.webkitSpeechRecognition, recognition = new Recognition(); recognition.lang = 'zh-CN'; recognition.onresult = function (event) { window.__receiveVoiceResult(event.results[0][0].transcript, ''); }; recognition.onerror = function () { window.__receiveVoiceResult('', '语音识别失败'); }; recognition.start(); return; }
-        window.__receiveVoiceResult('', '当前环境不支持语音输入');
-      }
-      window.__receiveVoiceResult = function (text, error) { var button = document.querySelector('[data-voice-target="' + voiceTargetId + '"]'); if (button) button.classList.remove('recording'); var input = document.getElementById(voiceTargetId); if (text && input) { input.value = (input.value ? input.value + ' ' : '') + text; input.focus(); showToast('已填入语音内容'); } else if (error) showToast(error); voiceTargetId = ''; };
-      window.mobileBack = function () { if (currentView !== 'home') { go('home'); return true; } return false; };
-
-      document.addEventListener('click', function (event) {
-        var goButton = event.target.closest('[data-go]'); if (goButton) { go(goButton.dataset.go); return; }
-        var voiceButton = event.target.closest('[data-voice-target]'); if (voiceButton) { startVoice(voiceButton.dataset.voiceTarget); return; }
-        var tab = event.target.closest('[data-library-tab]'); if (tab) { document.querySelectorAll('[data-library-tab]').forEach(function (item) { item.classList.toggle('active', item === tab); }); var recordsTab = tab.dataset.libraryTab === 'records'; document.getElementById('library-records').style.display = recordsTab ? '' : 'none'; document.getElementById('library-notes').style.display = recordsTab ? 'none' : ''; }
-      });
-      document.getElementById('home-note-save').addEventListener('click', function () { saveNote('home-note-input', 'home-note-status'); });
-      var notesSaveButton = document.getElementById('notes-note-save'); if (notesSaveButton) notesSaveButton.addEventListener('click', function () { saveNote('notes-note-input', 'notes-note-status'); });
-      document.getElementById('record-photos').addEventListener('change', renderPendingAttachments);
-      document.getElementById('record-files').addEventListener('change', renderPendingAttachments);
-      document.getElementById('record-form').addEventListener('submit', async function (event) { event.preventDefault(); var title = document.getElementById('record-title').value.trim(), description = document.getElementById('record-description').value.trim(); if (!title || !description) { showToast('请填写标题和记录内容'); return; } var submitButton = event.target.querySelector('button[type="submit"]'); submitButton.disabled = true; submitButton.textContent = '正在保存…'; try { var photoFiles = Array.from(document.getElementById('record-photos').files || []), documentFiles = Array.from(document.getElementById('record-files').files || []); var storedPhotos = await Promise.all(photoFiles.map(storeAttachment)), storedFiles = await Promise.all(documentFiles.map(storeAttachment)); var item = { id:'record-mobile-' + Date.now(), title:title, date:document.getElementById('record-date').value || '', category:document.getElementById('record-category').value, description:description, aiDescription:'', keywords:[], uncertainties:[], files:storedFiles, photos:storedPhotos, needsDate:!document.getElementById('record-date').value, createdVia:'mobile', createdAt:new Date().toISOString() }; var list = records(); list.unshift(item); write(RECORDS_KEY, list); event.target.reset(); document.getElementById('record-date').value = new Date().toISOString().slice(0,10); renderPendingAttachments(); render(); go('home'); upsertCloud('records', item).then(function () { showToast('经历和附件已保存到云端'); }).catch(function () { showToast('经历已保存到本机，云端暂不可用'); }); } catch (error) { showToast('附件保存失败：' + error.message); } finally { submitButton.disabled = false; submitButton.textContent = '保存经历'; } });
-      configureCloud();
-      go('home');
-      syncFromCloud();
-    }());
-  </script>
 </body>
 </html>

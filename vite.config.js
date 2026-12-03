@@ -127,6 +127,21 @@ function mediaPaths(id) {
 }
 
 function archiveStoragePlugin() {
+  let writeQueue = Promise.resolve();
+
+  function patchArchive(body) {
+    const operation = writeQueue.then(async () => {
+      const archive = await readArchive();
+      if (body.recordsPatch) archive.records = applyCollectionPatch(archive.records, body.recordsPatch);
+      if (body.notesPatch) archive.notes = applyCollectionPatch(archive.notes, body.notesPatch);
+      archive.updatedAt = new Date().toISOString();
+      await writeArchive(archive);
+      return archive;
+    });
+    writeQueue = operation.catch(() => {});
+    return operation;
+  }
+
   async function handleRequest(request, response, next) {
     const url = new URL(request.url || '/', 'http://127.0.0.1');
     if (url.pathname === archiveApiPath) {
@@ -135,13 +150,14 @@ function archiveStoragePlugin() {
         return;
       }
       if (request.method === 'PATCH') {
-        const body = JSON.parse((await readRequestBody(request, 10 * 1024 * 1024)).toString('utf8') || '{}');
-        const archive = await readArchive();
-        if (body.recordsPatch) archive.records = applyCollectionPatch(archive.records, body.recordsPatch);
-        if (body.notesPatch) archive.notes = applyCollectionPatch(archive.notes, body.notesPatch);
-        archive.updatedAt = new Date().toISOString();
-        await writeArchive(archive);
-        sendJson(response, 200, archive);
+        const content = await readRequestBody(request, 10 * 1024 * 1024);
+        let body;
+        try { body = JSON.parse(content.toString('utf8')); } catch {}
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendJson(response, 400, { error: 'Invalid archive patch' });
+          return;
+        }
+        sendJson(response, 200, await patchArchive(body));
         return;
       }
       sendJson(response, 405, { error: 'Method not allowed' });

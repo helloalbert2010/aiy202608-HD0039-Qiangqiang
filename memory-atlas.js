@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { getRecords } from './app.js';
+import { archiveReady, getRecords } from './app.js';
 
 const THEME_WORDS = ['团队', '研究', '数据', '领导', '表达', '合作', '竞赛', '问题', '社区', '演出', '设计', '实验', '调研', '主持', '创新', '写作', '艺术', '体育', '学术', '探索'];
 const TONES = [
@@ -19,7 +19,7 @@ function categoryTone(category) {
 
 function recordTerms(record) {
   const source = [record.title, record.description, record.aiDescription].filter(Boolean).join('');
-  const terms = new Set((record.keywords || []).map(String));
+  const terms = new Set(Array.isArray(record.keywords) ? record.keywords.map(String) : []);
   THEME_WORDS.forEach((word) => { if (source.includes(word)) terms.add(word); });
   return terms;
 }
@@ -184,7 +184,7 @@ function makeCardTexture(record, index) {
 }
 
 function formatDate(date) {
-  return date ? date.replaceAll('-', ' / ') : '待补充时间';
+  return date ? String(date).replaceAll('-', ' / ') : '待补充时间';
 }
 
 function initAtlas() {
@@ -201,13 +201,29 @@ function initAtlas() {
   const recordLinks = document.getElementById(idPrefix + '-record-links');
   if (recordCount) recordCount.textContent = String(records.length);
   if (edgeCount) edgeCount.textContent = String(connections.length);
-  if (recordLinks) recordLinks.innerHTML = records.map((record) => '<a href="/detail?id=' + encodeURIComponent(record.id) + '">' + String(record.title || '未命名经历').replace(/[&<>"']/g, '') + '</a>').join('');
+  if (recordLinks) {
+    const links = records.map((record) => {
+      const link = document.createElement('a');
+      link.href = '/detail?id=' + encodeURIComponent(record.id);
+      link.textContent = record.title || '未命名经历';
+      return link;
+    });
+    recordLinks.replaceChildren(...links);
+  }
 
   const loading = document.getElementById(idPrefix + '-loading');
+  const rotationButton = document.getElementById('atlas-rotation-toggle');
+  const resetButton = document.getElementById('atlas-reset');
+  function disableViewControls() {
+    if (rotationButton) rotationButton.disabled = true;
+    if (resetButton) resetButton.disabled = true;
+  }
+
   if (!records.length) {
     if (loading) loading.hidden = true;
     const empty = document.getElementById(idPrefix + '-empty');
     if (empty) empty.hidden = false;
+    disableViewControls();
     return;
   }
 
@@ -232,7 +248,17 @@ function initAtlas() {
   const cameraDirection = new THREE.Vector3(0.04, 0.025, 1).normalize();
   camera.position.copy(cameraDirection).multiplyScalar(currentFitDistance);
 
-  const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:isHomeView, powerPreference:'high-performance' });
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias:true, alpha:isHomeView, powerPreference:'high-performance' });
+  } catch {
+    if (loading) loading.hidden = true;
+    if (recordLinks) recordLinks.classList.add('atlas-record-links-visible');
+    const fallback = document.getElementById(idPrefix + '-fallback');
+    if (fallback) fallback.hidden = false;
+    disableViewControls();
+    return;
+  }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   if (isHomeView) renderer.setClearAlpha(0);
@@ -316,17 +342,24 @@ function initAtlas() {
     pointerDown = { x:event.clientX, y:event.clientY };
     renderer.domElement.style.cursor = 'grabbing';
   });
-  renderer.domElement.addEventListener('pointermove', (event) => setHovered(hitAt(event)));
+  renderer.domElement.addEventListener('pointermove', (event) => {
+    if (!pointerDown) setHovered(hitAt(event));
+  });
   renderer.domElement.addEventListener('pointerleave', () => setHovered(null));
+  renderer.domElement.addEventListener('pointercancel', () => {
+    pointerDown = null;
+    setHovered(null);
+    renderer.domElement.style.cursor = 'grab';
+  });
   renderer.domElement.addEventListener('pointerup', (event) => {
     const distance = pointerDown ? Math.hypot(event.clientX - pointerDown.x, pointerDown.y - event.clientY) : Infinity;
     const hit = hitAt(event);
     pointerDown = null;
     setHovered(hit);
+    renderer.domElement.style.cursor = hit ? 'pointer' : 'grab';
     if (distance < 7 && hit) location.href = '/detail?id=' + encodeURIComponent(hit.userData.record.id);
   });
 
-  const rotationButton = document.getElementById('atlas-rotation-toggle');
   if (rotationButton) {
     rotationButton.addEventListener('click', () => {
       controls.autoRotate = !controls.autoRotate;
@@ -336,7 +369,6 @@ function initAtlas() {
       rotationButton.setAttribute('aria-pressed', String(controls.autoRotate));
     });
   }
-  const resetButton = document.getElementById('atlas-reset');
   if (resetButton) {
     resetButton.addEventListener('click', () => {
       camera.position.copy(cameraDirection).multiplyScalar(currentFitDistance);
@@ -420,7 +452,7 @@ function initAtlas() {
 }
 
 async function boot() {
-  if (document.fonts?.ready) await document.fonts.ready;
+  await archiveReady;
   initAtlas();
 }
 

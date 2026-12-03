@@ -1,38 +1,76 @@
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
 const GLM_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
 const GLM_TRANSCRIPTION_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/audio/transcriptions';
+const GLM_FILES_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/files';
 
-async function requestJson(url, apiKey, body) {
-  if (!apiKey) throw new Error('缺少 API Key');
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + apiKey
-    },
-    body: JSON.stringify(body)
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error('模型请求失败（' + response.status + '）：' + detail.slice(0, 240));
+async function requestModel(action, url, credentials, body, signal) {
+  const accessCode = credentials?.accessCode;
+  const token = accessCode || credentials;
+  if (!token) throw new Error('请先在设置中配置模型');
+
+  const headers = { Authorization: 'Bearer ' + token };
+  if (body instanceof FormData) {
+    if (accessCode) body.set('action', action);
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(accessCode ? { action, body } : body);
+    if (accessCode && new TextEncoder().encode(body).byteLength > 4000000) {
+      throw new Error('发送给模型的内容超过 4 MB');
+    }
   }
-  return response.json();
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  signal?.addEventListener('abort', abort, { once: true });
+
+  try {
+    const response = await fetch(accessCode ? '/api/archive-ai' : url, {
+      method: 'POST',
+      headers,
+      body,
+      signal: controller.signal
+    });
+    if (response.status === 401 || response.status === 403) {
+      throw new Error(accessCode ? '请在设置中检查 AI 访问码' : '请在设置中检查 API Key');
+    }
+    if (response.status === 413) throw new Error('发送给模型的内容超过大小限制');
+    if (!response.ok) throw new Error('模型请求失败（' + response.status + '）');
+    return await response.json();
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (controller.signal.aborted) throw new Error('模型响应超时，请重试');
+    if (error instanceof TypeError) throw new Error('无法连接模型服务');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+function modelContent(data) {
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content !== 'string' || !content.trim()) throw new Error('模型没有返回有效内容');
+  return content;
 }
 
 export async function analyzeTextWithDeepSeek(apiKey, prompt) {
-  const data = await requestJson(DEEPSEEK_ENDPOINT, apiKey, {
+  const data = await requestModel('text', DEEPSEEK_ENDPOINT, apiKey, {
     model: 'deepseek-v4-pro',
     messages: [
       { role: 'system', content: '你是一名严谨的学生经历档案整理助手。只使用输入中的事实，不确定内容必须明确标注。请输出结构化 JSON。' },
       { role: 'user', content: prompt }
     ],
+    thinking: { type: 'disabled' },
     response_format: { type: 'json_object' },
+    max_tokens: 3000,
     temperature: 0.2
   });
-  return data.choices?.[0]?.message?.content || '';
+  return modelContent(data);
 }
 
-export async function chatWithDeepSeek(apiKey, messages, records, notes = [], selectedRecordIds = []) {
+export async function chatWithDeepSeek(apiKey, messages, records, notes = [], selectedRecordIds = [], signal) {
   const recordContext = (records || []).map((record) => ({
     id: record.id,
     title: record.title,
@@ -47,7 +85,7 @@ export async function chatWithDeepSeek(apiKey, messages, records, notes = [], se
     createdAt: note.createdAt,
     content: note.content
   }));
-  const data = await requestJson(DEEPSEEK_ENDPOINT, apiKey, {
+  const data = await requestModel('text', DEEPSEEK_ENDPOINT, apiKey, {
     model: 'deepseek-v4-pro',
     messages: [
       {
@@ -56,10 +94,12 @@ export async function chatWithDeepSeek(apiKey, messages, records, notes = [], se
       },
       ...messages.slice(-12)
     ],
+    thinking: { type: 'disabled' },
     response_format: { type: 'json_object' },
+    max_tokens: 4000,
     temperature: 0.55
-  });
-  return data.choices?.[0]?.message?.content || '';
+  }, signal);
+  return modelContent(data);
 }
 
 export async function synthesizeEventForRetrieval(apiKey, event, analyses = []) {
@@ -84,31 +124,54 @@ export async function analyzeMediaWithGlm(apiKey, input) {
   if (input.mediaType === 'audio') throw new Error('音频必须使用专用语音转写接口');
   const content = [{ type: 'text', text: input.prompt }];
   if (input.dataUrl) content.push({ type: 'image_url', image_url: { url: input.dataUrl } });
-  const data = await requestJson(GLM_ENDPOINT, apiKey, {
+  const data = await requestModel('vision', GLM_ENDPOINT, apiKey, {
     model: 'glm-5v-turbo',
     messages: [{ role: 'user', content }],
     temperature: 0.1
   });
-  return data.choices?.[0]?.message?.content || '';
+  return modelContent(data);
+}
+
+export async function extractDocumentWithGlm(credentials, file) {
+  const form = new FormData();
+  form.append('file', file, file.name || 'document');
+  if (credentials?.accessCode) {
+    if (file.size > 3900000) throw new Error('文档超过 3.9 MB，已跳过正文分析');
+    const data = await requestModel('document', GLM_FILES_ENDPOINT, credentials, form);
+    if (typeof data.text !== 'string' || !data.text.trim()) throw new Error('文档未返回可读文字');
+    return data.text.trim();
+  }
+
+  form.append('purpose', 'file-extract');
+  const upload = await requestModel('document', GLM_FILES_ENDPOINT, credentials, form);
+  const id = upload.id || upload.file_id || upload.data?.id || upload.data?.file_id;
+  if (!id) throw new Error('文件服务未返回文档编号');
+
+  const url = GLM_FILES_ENDPOINT + '/' + encodeURIComponent(id);
+  const headers = { Authorization: 'Bearer ' + credentials };
+  try {
+    const response = await fetch(url + '/content', { headers, signal: AbortSignal.timeout(45000) });
+    if (!response.ok) throw new Error('文档正文读取失败（' + response.status + '）');
+    const raw = await response.text();
+    let text = raw;
+    if (response.headers.get('content-type')?.includes('application/json')) {
+      const data = JSON.parse(raw);
+      text = data.content || data.text || data.result || data.data?.content || data.data?.text;
+    }
+    if (typeof text !== 'string' || !text.trim()) throw new Error('文档未返回可读文字');
+    return text.trim();
+  } finally {
+    await fetch(url, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }).catch(() => {});
+  }
 }
 
 export async function transcribeAudioWithGlm(apiKey, audioBlob, filename = 'experience-recording.wav') {
-  if (!apiKey) throw new Error('缺少 GLM API Key');
   const form = new FormData();
   form.append('model', 'glm-asr-2512');
   form.append('file', audioBlob, filename);
-  const response = await fetch(GLM_TRANSCRIPTION_ENDPOINT, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + apiKey },
-    body: form
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error('语音转写请求失败（' + response.status + '）：' + detail.slice(0, 240));
-  }
-  const data = await response.json();
+  const data = await requestModel('transcription', GLM_TRANSCRIPTION_ENDPOINT, apiKey, form);
   const transcript = data.text || data.result || data.transcript || data.choices?.[0]?.message?.content;
-  if (!transcript) throw new Error('接口没有返回转写文字');
+  if (typeof transcript !== 'string' || !transcript.trim()) throw new Error('接口没有返回转写文字');
   return transcript;
 }
 

@@ -26,7 +26,10 @@ root.outerHTML = `
                   <h2>等待第一段经历</h2>
                   <p>此刻，会从第一条记录开始生长。</p>
                 </div>
-                <nav class="sr-only" id="home-atlas-record-links" aria-label="事件星球记录列表"></nav>
+                <section class="atlas-record-list" aria-label="经历列表">
+                  <p id="home-atlas-fallback" hidden>当前浏览器无法显示三维星球。可从下方打开经历。</p>
+                  <nav class="atlas-record-links" id="home-atlas-record-links" aria-label="事件星球记录列表"></nav>
+                </section>
               </div>
             </div>
 

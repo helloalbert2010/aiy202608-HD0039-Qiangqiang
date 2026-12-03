@@ -2,27 +2,41 @@ package com.myarchive.mobile;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.speech.RecognizerIntent;
+import android.text.InputType;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.ValueCallback;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 
 import android.content.ActivityNotFoundException;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
+    private static final String ASSET_PAGE = "file:///android_asset/index.html";
     private static final int REQUEST_RECORD_AUDIO = 4101;
     private static final int REQUEST_SPEECH = 4102;
     private static final int REQUEST_FILE_CHOOSER = 4103;
@@ -30,10 +44,13 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private PermissionRequest pendingMediaPermission;
     private boolean voiceRequested;
+    private final ExecutorService archiveRequests = Executors.newFixedThreadPool(2);
+    private volatile String archiveAccessCode = "";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        archiveAccessCode = readArchiveAccessCode();
         getWindow().setStatusBarColor(android.graphics.Color.rgb(250, 250, 255));
         getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         webView = new WebView(this);
@@ -46,7 +63,17 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setTextZoom(100);
-        webView.setWebViewClient(new WebViewClient());
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                return !ASSET_PAGE.equals(request.getUrl().toString());
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                return !ASSET_PAGE.equals(url);
+            }
+        });
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
@@ -113,7 +140,7 @@ public class MainActivity extends Activity {
         });
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
         setContentView(webView);
-        webView.loadUrl("file:///android_asset/index.html");
+        webView.loadUrl(ASSET_PAGE);
     }
 
     private void launchSpeechRecognizer() {
@@ -136,14 +163,61 @@ public class MainActivity extends Activity {
         webView.evaluateJavascript("window.__receiveVoiceResult(" + result + "," + failure + ")", null);
     }
 
-    private String supabaseConfigJson() {
-        return "{\"url\":" + JSONObject.quote(BuildConfig.SUPABASE_URL)
-                + ",\"key\":" + JSONObject.quote(BuildConfig.SUPABASE_PUBLISHABLE_KEY) + "}";
+    private File accessCodeFile() {
+        return new File(getNoBackupFilesDir(), "archive-access-code");
     }
 
-    private String aiConfigJson() {
-        return "{\"deepseek\":" + JSONObject.quote(BuildConfig.DEEPSEEK_API_KEY)
-                + ",\"glm\":" + JSONObject.quote(BuildConfig.GLM_API_KEY) + "}";
+    private String readArchiveAccessCode() {
+        try (FileInputStream input = new FileInputStream(accessCodeFile())) {
+            byte[] data = new byte[257];
+            int length = input.read(data);
+            return length > 0 && length <= 256 ? new String(data, 0, length, StandardCharsets.US_ASCII) : "";
+        } catch (IOException error) {
+            return "";
+        }
+    }
+
+    private void editArchiveAccessCode() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setSingleLine(true);
+        FrameLayout container = new FrameLayout(this);
+        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
+        container.setPadding(padding, 0, padding, 0);
+        container.addView(input, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this).setTitle("档案访问码")
+                .setMessage("填写与网页版相同的访问码，即可同步档案并使用模型。")
+                .setView(container)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清除", (dialog, button) -> saveArchiveAccessCode(""))
+                .setPositiveButton("保存", (dialog, button) -> {
+                    String code = input.getText().toString().trim();
+                    if (!code.matches("[!-~]{32,256}")) {
+                        android.widget.Toast.makeText(this, "访问码格式有误", android.widget.Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    saveArchiveAccessCode(code);
+                }).show();
+    }
+
+    private void saveArchiveAccessCode(String code) {
+        try (FileOutputStream output = new FileOutputStream(accessCodeFile())) {
+            output.write(code.getBytes(StandardCharsets.US_ASCII));
+            archiveAccessCode = code;
+        } catch (IOException error) {
+            android.widget.Toast.makeText(this, "无法保存访问码", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        webView.evaluateJavascript("window.onArchiveAccessChanged && window.onArchiveAccessChanged()", null);
+    }
+
+    @Override
+    protected void onDestroy() {
+        archiveRequests.shutdownNow();
+        webView.removeJavascriptInterface("AndroidBridge");
+        webView.destroy();
+        webView = null;
+        super.onDestroy();
     }
 
     @Override
@@ -206,13 +280,32 @@ public class MainActivity extends Activity {
 
     private class AndroidBridge {
         @JavascriptInterface
-        public String getSupabaseConfig() {
-            return supabaseConfigJson();
+        public boolean hasArchiveAccessCode() {
+            return !archiveAccessCode.isEmpty();
         }
 
         @JavascriptInterface
-        public String getAiConfig() {
-            return aiConfigJson();
+        public void editArchiveAccessCode() {
+            runOnUiThread(() -> MainActivity.this.editArchiveAccessCode());
+        }
+
+        @JavascriptInterface
+        public void postArchive(String requestId, String target, String mimeType, String payload) {
+            if (requestId == null || !requestId.matches("[0-9]{1,12}") || target == null || mimeType == null || payload == null) return;
+            String code = archiveAccessCode;
+            archiveRequests.execute(() -> {
+                ArchiveProxy.Response response;
+                try {
+                    response = ArchiveProxy.post(target, code, mimeType, payload);
+                } catch (IOException | IllegalArgumentException error) {
+                    response = new ArchiveProxy.Response(502, "");
+                }
+                String callback = "window.onArchiveProxyResponse(" + JSONObject.quote(requestId)
+                        + "," + response.status + "," + JSONObject.quote(response.body) + ")";
+                runOnUiThread(() -> {
+                    if (webView != null && ASSET_PAGE.equals(webView.getUrl())) webView.evaluateJavascript(callback, null);
+                });
+            });
         }
 
         @JavascriptInterface

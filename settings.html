@@ -11,7 +11,37 @@
   <body data-page="settings">
     <div class="app-shell"><aside class="sidebar" id="sidebar"></aside><div class="content"><header class="topbar" id="topbar"></header><main class="main">
       <div class="section-head"><div><div class="eyebrow">WORKSPACE</div><h1 class="page-title">设置</h1><p class="page-subtitle">连接模型、管理自定义分类，让记录流程更顺手。</p></div></div>
-      <div class="settings-grid"><section class="settings-panel"><h2>模型与 API Key</h2><p>当前为本地 MVP。填入自己的 Key 后，即可把预留的调用方法接到真实服务。</p><form id="settings-form"><div class="field"><label class="api-label" for="deepseek-key">DeepSeek V4 Pro · 文字分析</label><input id="deepseek-key" type="password" placeholder="sk-..." autocomplete="off" /><p class="api-help">用于标题、分类、文本总结和经历检索。</p></div><div class="field"><label class="api-label" for="glm-key">GLM API Key · 文件 / 图片 / 语音</label><input id="glm-key" type="password" placeholder="填入 GLM API Key" autocomplete="off" /><p class="api-help">图片与文件使用 GLM-5V-Turbo；录音使用 GLM-ASR-2512 专用转写接口。两者复用同一个 Key，并依次调用。</p></div><div class="api-status" id="api-status"><span></span><span class="api-status-text">尚未连接真实模型，当前使用本地演示分析</span></div><div class="save-bar"><button class="btn btn-primary" type="submit">保存设置</button></div></form></section><aside class="settings-panel"><h2>自定义分类</h2><p>创建你自己的分类，之后可以在记录页面直接选择。</p><form id="category-form"><div class="field"><label class="api-label" for="custom-category">新分类名称</label><div class="input-with-action"><input id="custom-category" type="text" placeholder="例如：公益倡议" /><button class="input-action" type="submit">添加</button></div></div></form><div class="custom-category-list" id="custom-category-list"></div></aside></div>
+      <div class="settings-grid">
+        <section class="settings-panel">
+          <h2>模型连接</h2>
+          <p>模型可用于对话、经历摘要、附件分析和语音转写。</p>
+          <form id="settings-form">
+            <div class="field" id="proxy-ai-settings" hidden>
+              <label class="api-label" for="ai-access-code">AI 访问码</label>
+              <input id="ai-access-code" type="password" autocomplete="off" maxlength="256" aria-describedby="ai-access-help" />
+              <p class="api-help" id="ai-access-help">访问码会保存在当前标签页，关闭后需要重新填写。</p>
+            </div>
+            <div id="direct-ai-settings" hidden>
+              <div class="field">
+                <label class="api-label" for="deepseek-key">DeepSeek API Key · 文字分析</label>
+                <input id="deepseek-key" type="password" placeholder="sk-..." autocomplete="off" />
+              </div>
+              <div class="field">
+                <label class="api-label" for="glm-key">GLM API Key · 文件 / 图片 / 语音</label>
+                <input id="glm-key" type="password" placeholder="填入 GLM API Key" autocomplete="off" />
+              </div>
+            </div>
+            <div class="api-status" id="api-status" role="status"><span class="api-status-dot" aria-hidden="true"></span><span class="api-status-text"></span></div>
+            <div class="save-bar" id="save-ai-settings" hidden><button class="btn btn-primary" type="submit">保存设置</button></div>
+          </form>
+        </section>
+        <aside class="settings-panel">
+          <h2>自定义分类</h2>
+          <p>创建你自己的分类，之后可以在记录页面直接选择。</p>
+          <form id="category-form"><div class="field"><label class="api-label" for="custom-category">新分类名称</label><div class="input-with-action"><input id="custom-category" type="text" placeholder="例如：公益倡议" /><button class="input-action" type="submit">添加</button></div></div></form>
+          <div class="custom-category-list" id="custom-category-list"></div>
+        </aside>
+      </div>
     </main></div></div>
     <div id="global-modals"></div><div class="toast" id="toast"></div><script type="module" src="/app.js"></script>
   </body>
