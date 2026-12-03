@@ -1,32 +1,18 @@
 (function (global) {
   'use strict';
 
-  var DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
-  var GLM_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
-  var GLM_TRANSCRIPTION_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/audio/transcriptions';
-  var GLM_FILES_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/files';
-
-  async function requestJson(url, apiKey, body) {
-    if (!apiKey) throw new Error('缺少 API Key');
-    var response = await fetch(url, {
-      method:'POST',
-      headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + apiKey },
-      body:JSON.stringify(body)
-    });
-    if (!response.ok) {
-      var detail = await response.text();
-      throw new Error('模型请求失败（' + response.status + '）：' + detail.slice(0, 240));
-    }
-    return response.json();
+  async function requestJson(action, enabled, body) {
+    if (!enabled) throw new Error('请先填写档案访问码');
+    return global.postArchive('ai', { action:action, body:body });
   }
-
   async function analyzeTextWithDeepSeek(apiKey, prompt) {
-    var data = await requestJson(DEEPSEEK_ENDPOINT, apiKey, {
+    var data = await requestJson('text', apiKey, {
       model:'deepseek-v4-pro',
       messages:[
         { role:'system', content:'你是一名严谨的学生经历档案整理助手。只使用输入中的事实，不确定内容必须明确标注。请输出结构化 JSON。' },
         { role:'user', content:prompt }
       ],
+      thinking:{ type:'disabled' },
       response_format:{ type:'json_object' },
       temperature:0.2
     });
@@ -34,10 +20,10 @@
   }
 
   async function analyzeMediaWithGlm(apiKey, input) {
-    if (!apiKey) throw new Error('缺少 GLM API Key');
+    if (!apiKey) throw new Error('缺少 GLM 档案访问码');
     var content = [{ type:'text', text:input.prompt }];
     if (input.dataUrl) content.push({ type:'image_url', image_url:{ url:input.dataUrl } });
-    var data = await requestJson(GLM_ENDPOINT, apiKey, {
+    var data = await requestJson('vision', apiKey, {
       model:'glm-5v-turbo',
       messages:[{ role:'user', content:content }],
       temperature:0.1
@@ -45,57 +31,25 @@
     return data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content || '' : '';
   }
 
-  async function extractDocumentWithGlm(apiKey, file) {
-    if (!apiKey) throw new Error('缺少 GLM API Key');
+  async function extractDocumentWithGlm(enabled, file) {
+    if (!enabled) throw new Error('请先填写档案访问码');
     var form = new FormData();
-    form.append('purpose', 'file-extract');
-    form.append('file', file, file.name || 'document');
-    var upload = await fetch(GLM_FILES_ENDPOINT, { method:'POST', headers:{ Authorization:'Bearer ' + apiKey }, body:form });
-    if (!upload.ok) {
-      var uploadDetail = await upload.text();
-      throw new Error('文档上传失败（' + upload.status + '）：' + uploadDetail.slice(0, 240));
-    }
-    var uploaded = await upload.json();
-    var fileId = uploaded.id || uploaded.file_id || (uploaded.data && (uploaded.data.id || uploaded.data.file_id));
-    if (!fileId) throw new Error('文档上传接口没有返回 file_id');
-    try {
-      var contentResponse = await fetch(GLM_FILES_ENDPOINT + '/' + encodeURIComponent(fileId) + '/content', { headers:{ Authorization:'Bearer ' + apiKey } });
-      if (!contentResponse.ok) {
-        var contentDetail = await contentResponse.text();
-        throw new Error('文档提取失败（' + contentResponse.status + '）：' + contentDetail.slice(0, 240));
-      }
-      var raw = await contentResponse.text();
-      var extracted = raw;
-      try {
-        var parsed = JSON.parse(raw);
-        extracted = parsed.content || parsed.text || parsed.result || (parsed.data && (parsed.data.content || parsed.data.text)) || raw;
-      } catch (_) {}
-      if (typeof extracted !== 'string') extracted = JSON.stringify(extracted);
-      if (!extracted.trim()) throw new Error('文档提取接口没有返回正文');
-      return extracted.trim();
-    } finally {
-      fetch(GLM_FILES_ENDPOINT + '/' + encodeURIComponent(fileId), { method:'DELETE', headers:{ Authorization:'Bearer ' + apiKey } }).catch(function () {});
-    }
+    form.set('action', 'document');
+    form.set('file', file, file.name || 'document');
+    var result = await global.postArchive('ai', form);
+    if (!result.text) throw new Error('文档没有返回可读文字');
+    return result.text;
   }
 
-  async function transcribeAudioWithGlm(apiKey, audioBlob, filename) {
-    if (!apiKey) throw new Error('缺少 GLM API Key');
+  async function transcribeAudioWithGlm(enabled, audioBlob, filename) {
+    if (!enabled) throw new Error('请先填写档案访问码');
     var form = new FormData();
-    form.append('model', 'glm-asr-2512');
-    form.append('file', audioBlob, filename || 'experience-recording.wav');
-    var response = await fetch(GLM_TRANSCRIPTION_ENDPOINT, {
-      method:'POST',
-      headers:{ Authorization:'Bearer ' + apiKey },
-      body:form
-    });
-    if (!response.ok) {
-      var detail = await response.text();
-      throw new Error('语音转写请求失败（' + response.status + '）：' + detail.slice(0, 240));
-    }
-    var data = await response.json();
-    var transcript = data.text || data.result || data.transcript || (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content);
-    if (!transcript) throw new Error('接口没有返回转写文字');
-    return transcript;
+    form.set('action', 'transcription');
+    form.set('model', 'glm-asr-2512');
+    form.set('file', audioBlob, filename || 'experience-recording.wav');
+    var data = await global.postArchive('ai', form);
+    if (!data.text) throw new Error('接口没有返回转写文字');
+    return data.text;
   }
 
   function writeWavString(view, offset, value) {
@@ -196,7 +150,21 @@
     return transcripts.map(function (part) { return String(part || '').trim(); }).filter(Boolean).join('\n');
   }
 
-  function fileToDataUrl(file) {
+  async function fileToDataUrl(file) {
+    if (!/^image\/(?:jpeg|png|webp)$/.test(file.type) || file.size > 2800000) {
+      var bitmap = await createImageBitmap(file);
+      try {
+        var scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+        var canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        var context = canvas.getContext('2d', { alpha:false });
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg', 0.84);
+      } finally { bitmap.close(); }
+    }
     return new Promise(function (resolve, reject) {
       var reader = new FileReader();
       reader.onload = function () { resolve(reader.result); };
@@ -262,7 +230,7 @@
         analyses.push({ type:'text', result:input.description, warning:'文字独立分析失败：' + error.message });
       }
     } else if (input.description) {
-      analyses.push({ type:'text', result:input.description, warning:'未配置 DeepSeek Key' });
+      analyses.push({ type:'text', result:input.description, warning:'尚未连接文字模型' });
     }
     if (input.transcript && keys.glm) {
       try {
@@ -277,13 +245,12 @@
     for (var documentIndex = 0; documentIndex < input.documents.length; documentIndex += 1) {
       var documentFile = input.documents[documentIndex];
       if (!keys.glm) {
-        analyses.push({ type:'document', name:documentFile.name, note:'文件已保存，未配置 GLM Key' });
+        analyses.push({ type:'document', name:documentFile.name, note:'文件已保存，尚未连接语音和附件模型' });
         continue;
       }
       try {
         var documentText = await extractDocumentWithGlm(keys.glm, documentFile);
-        var documentResult = await analyzeMediaWithGlm(keys.glm, { prompt:'读取以下活动文档提取内容，提取活动名称、日期、地点、参与者行动和可核实结果；不能确认的内容要明确说明。只输出事实分析。\n' + documentText.slice(0, 50000) });
-        analyses.push({ type:'document', name:documentFile.name, result:documentResult });
+        analyses.push({ type:'document', name:documentFile.name, result:documentText.slice(0, 10000) });
       } catch (error) {
         analyses.push({ type:'document', name:documentFile.name, note:'文件已保存并以文件名作为检索线索', warning:'文件分析失败：' + error.message });
       }
@@ -294,7 +261,7 @@
     for (var photoIndex = 0; photoIndex < input.photos.length; photoIndex += 1) {
       var photoFile = input.photos[photoIndex];
       if (!keys.glm) {
-        analyses.push({ type:'photo', name:photoFile.name, warning:'未配置 GLM Key' });
+        analyses.push({ type:'photo', name:photoFile.name, warning:'尚未连接语音和附件模型' });
         continue;
       }
       try {

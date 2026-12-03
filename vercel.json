@@ -2,6 +2,17 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
   "trailingSlash": false,
+  "build": {
+    "env": {
+      "VITE_ARCHIVE_CLOUD_PROXY": "true",
+      "VITE_ARCHIVE_AI_PROXY": "true"
+    }
+  },
+  "functions": {
+    "api/archive-ai.js": {
+      "maxDuration": 60
+    }
+  },
   "redirects": [
     {
       "source": "/index",

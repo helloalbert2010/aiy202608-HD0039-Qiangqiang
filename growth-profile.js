@@ -109,7 +109,10 @@ function annualDomainEvidence(records, year) {
 }
 
 export function getAvailableGrowthYears(records) {
-  var years = Array.from(new Set((records || []).map(function (record) { return Number(String(record.date || '').slice(0, 4)); }).filter(Number.isFinite))).sort(function (a, b) { return b - a; });
+  var years = Array.from(new Set((records || []).flatMap(function (record) {
+    var match = /^([1-9]\d{3})-\d{2}-\d{2}/.exec(String(record?.date || ''));
+    return match ? [Number(match[1])] : [];
+  }))).sort(function (a, b) { return b - a; });
   if (!years.length) {
     var current = new Date().getFullYear();
     return [current, current - 1];
@@ -290,8 +293,10 @@ export function initGrowthProfile(options) {
   });
   function updateYears(currentYearChanged) {
     state.currentYear = Number(currentSelect.value);
-    state.baselineYear = currentYearChanged ? state.currentYear - 1 : Number(baselineSelect.value);
-    if (state.baselineYear >= state.currentYear) state.baselineYear = state.currentYear - 1;
+    state.baselineYear = Number(baselineSelect.value);
+    if (currentYearChanged || state.baselineYear >= state.currentYear) {
+      state.baselineYear = years.find(function (year) { return year < state.currentYear; }) || state.currentYear - 1;
+    }
     ensureYearOption(baselineSelect, state.baselineYear); baselineSelect.value = String(state.baselineYear);
     renderProfile();
   }

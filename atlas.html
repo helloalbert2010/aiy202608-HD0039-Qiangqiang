@@ -21,7 +21,7 @@
             <div class="atlas-title-block">
               <div class="eyebrow">MEMORY CONSTELLATION</div>
               <h1>事件星球</h1>
-              <p>林墨的成长轨迹 · 持续生成中</p>
+              <p>你的成长轨迹与经历关系</p>
             </div>
             <div class="atlas-header-tools">
               <div class="atlas-metrics" aria-live="polite">
@@ -45,7 +45,10 @@
               <p>保存第一段经历后，它会出现在这里。</p>
               <a class="btn btn-primary" href="/record">记录新经历</a>
             </div>
-            <nav class="sr-only" id="atlas-record-links" aria-label="事件星球记录列表"></nav>
+            <section class="atlas-record-list" aria-label="经历列表">
+              <p id="atlas-fallback" hidden>当前浏览器无法显示三维星球。可从下方打开经历。</p>
+              <nav class="atlas-record-links" id="atlas-record-links" aria-label="事件星球记录列表"></nav>
+            </section>
           </section>
         </main>
       </div>

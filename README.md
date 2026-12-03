@@ -42,10 +42,8 @@
 
 ## Android 安装包
 
-- 可直接安装的 APK：[`android-app/MyArchive-mobile.apk`](android-app/MyArchive-mobile.apk)
 - 包名：`com.myarchive.mobile`
-- SHA-256：`82D05412B5AB8E667E15D6EFDF08E1DD5F3C771F557251FA5D8483A197D33CEB`
-- 手机端直接调用同一套 Supabase `records` / `notes` 数据表，Web 与 Android 共享记录和随手记。
+- 新版 Android 使用档案访问码调用网站的归档和 AI 接口。旧版 APK 含已公开的服务凭据，需要更新。
 - 事件记录已对齐 Web 端核心流程：文本整理、图片分析、PDF/DOC/DOCX 文件提取分析、GLM 语音转写、DeepSeek 结构化分析，AI 分析完成后写入数据库。
 - 首页保留 MyArchive 品牌、Web 同款 Slogan、大号事件记录入口和随手记输入区，不额外增加 Dashboard。
 
@@ -116,7 +114,7 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `/notes` | `notes.html` | 按时间查看所有随手记正文 |
 | `/atlas` | `atlas.html` | 事件关系星球 |
 | `/growth` | `growth.html` | 个人成长画像、特质雷达与年度认知边界对比 |
-| `/settings` | `settings.html` | 兼容入口，访问后自动回到首页 |
+| `/settings` | `settings.html` | 配置归档访问码、本机 AI 和自定义分类 |
 
 线上由 Vercel `cleanUrls` 提供无 `.html` 后缀路由，本地开发和预览服务提供相同映射；旧 `.html` 地址会重定向到对应的干净 URL。
 
@@ -163,7 +161,7 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `sessionStorage` | `ji-chat-v2` | 当前会话聊天记录 |
 | IndexedDB | `ji-media-v1` / `uploads` | 旧附件迁移来源和共享接口不可用时的兜底 |
 
-比赛演示可在被 Git 忽略的 `.env.local` 中配置 `VITE_DEEPSEEK_API_KEY` 和 `VITE_GLM_API_KEY`，启动 Vite 后页面会自动使用它们，评委无需填写 Key。当前请求从浏览器直接发往 DeepSeek 和 GLM，因此生产环境必须改为由受控服务端代理请求、保存密钥并执行鉴权；不要将真实生产 Key 放在浏览器中。
+本机可在被 Git 忽略的 `.env.local` 中配置 `VITE_DEEPSEEK_API_KEY` 和 `VITE_GLM_API_KEY`，通过 `npm run dev` 测试模型。线上归档与模型接口使用 [Vercel 恢复步骤](docs/production-recovery.md) 中的服务端变量和访问码。
 
 ## Supabase 数据库准备
 

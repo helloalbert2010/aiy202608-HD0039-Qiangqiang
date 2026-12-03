@@ -1,7 +1,9 @@
-import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
+import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, extractDocumentWithGlm, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
+import { getArchiveAccessCode, setArchiveAccessCode } from './archive-access.js';
 import {
   applyCloudCollectionPatch,
   isCloudConfigured,
+  isCloudProxyEnabled,
   markCloudMigrationComplete,
   migrateArchiveToCloud,
   readCloudArchive,
@@ -45,8 +47,6 @@ const RECORDS_KEY = 'ji-records-v1';
 const SETTINGS_KEY = 'ji-settings-v1';
 const CHAT_KEY = 'ji-chat-v2';
 const NOTES_KEY = 'ji-notes-v1';
-const NOTES_SPREAD_MIGRATION_KEY = 'ji-notes-spread-v1';
-const NOTES_SPREAD_BACKUP_KEY = 'ji-notes-backup-before-spread-v1';
 const SHARED_STORAGE_MIGRATION_KEY = 'ji-shared-file-storage-v1';
 const SHARED_RECORDS_PENDING_KEY = 'ji-shared-records-pending-v1';
 const SHARED_NOTES_PENDING_KEY = 'ji-shared-notes-pending-v1';
@@ -65,18 +65,18 @@ const SEED_RECORDS = [
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>'"]/g, function (char) { return ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', "'":'&#39;', '"':'&quot;' })[char]; });
 }
+function newArchiveId(prefix) {
+  var bytes = crypto.getRandomValues(new Uint8Array(16));
+  return prefix + '-' + Array.from(bytes, function (value) { return value.toString(16).padStart(2, '0'); }).join('');
+}
 function dateLabel(date) {
   if (!date) return '待补充时间';
   var bits = date.split('-');
   return bits.length === 3 ? bits[0] + ' / ' + bits[1] + ' / ' + bits[2] : date;
 }
 export function getRecords() {
-  try {
-    var saved = JSON.parse(localStorage.getItem(RECORDS_KEY));
-    if (Array.isArray(saved)) return saved;
-  } catch (e) {}
-  localStorage.setItem(RECORDS_KEY, JSON.stringify(SEED_RECORDS));
-  return SEED_RECORDS.slice();
+  if (archiveAccessRequired) return [];
+  return readArchiveCollection('records') || (isCloudConfigured() ? [] : structuredClone(SEED_RECORDS));
 }
 function readStoredCollection(key) {
   try {
@@ -105,25 +105,39 @@ function readPendingPatch(key) {
 function patchHasChanges(patch) { return Boolean((patch.upsert || []).length || (patch.deleteIds || []).length); }
 var sharedWriteQueue = Promise.resolve();
 var cloudWriteQueue = Promise.resolve();
+var hasProjectFileServer = import.meta.env.DEV || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+var archiveAccessRequired = false;
+var privateArchive = { records:[], notes:[], categories:[] };
+function readArchiveCollection(collection) {
+  if (isCloudProxyEnabled()) return structuredClone(privateArchive[collection]);
+  return readStoredCollection(collection === 'records' ? RECORDS_KEY : NOTES_KEY);
+}
 function queueArchivePatch(collection, patch, pendingKey) {
-  if (!patchHasChanges(patch)) return Promise.resolve();
+  if (!patchHasChanges(patch) && !patchHasChanges(readPendingPatch(pendingKey))) return Promise.resolve(true);
   var pending = mergeCollectionPatches(readPendingPatch(pendingKey), patch);
   localStorage.setItem(pendingKey, JSON.stringify(pending));
+  if (!hasProjectFileServer) return Promise.resolve(false);
   sharedWriteQueue = sharedWriteQueue.catch(function () {}).then(async function () {
-    var rawPending = localStorage.getItem(pendingKey); if (!rawPending) return;
+    var rawPending = localStorage.getItem(pendingKey); if (!rawPending) return true;
     var currentPatch = JSON.parse(rawPending); var payload = {};
     payload[collection + 'Patch'] = currentPatch;
-    var response = await fetch(ARCHIVE_API_PATH, { method:'PATCH', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(payload), keepalive:true });
+    var response = await fetch(ARCHIVE_API_PATH, { method:'PATCH', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(payload) });
     if (!response.ok) throw new Error('共享存储写入失败（' + response.status + '）');
     var archive = await response.json();
+    if (!Array.isArray(archive[collection])) throw new Error('共享存储没有返回已保存的数据');
     if (localStorage.getItem(pendingKey) === rawPending) {
       localStorage.removeItem(pendingKey);
-      if (Array.isArray(archive[collection])) localStorage.setItem(collection === 'records' ? RECORDS_KEY : NOTES_KEY, JSON.stringify(archive[collection]));
+      localStorage.setItem(collection === 'records' ? RECORDS_KEY : NOTES_KEY, JSON.stringify(archive[collection]));
     }
+    return true;
   });
-  return sharedWriteQueue.catch(function (error) { console.warn('[MyArchive] Shared file write failed:', error); });
+  return sharedWriteQueue.catch(function (error) { console.warn('[MyArchive] Shared file write failed:', error); return false; });
 }
 function cacheCloudArchive(archive) {
+  if (isCloudProxyEnabled()) {
+    privateArchive = archive;
+    return;
+  }
   localStorage.setItem(RECORDS_KEY, JSON.stringify(Array.isArray(archive.records) ? archive.records : []));
   localStorage.setItem(NOTES_KEY, JSON.stringify(Array.isArray(archive.notes) ? archive.notes : []));
   var settings = getSettings();
@@ -131,36 +145,36 @@ function cacheCloudArchive(archive) {
   saveSettings(settings);
 }
 function queueCloudCollectionPatch(collection, patch) {
-  if (!patchHasChanges(patch)) return Promise.resolve();
+  if (!patchHasChanges(patch)) return Promise.resolve(true);
   cloudWriteQueue = cloudWriteQueue.catch(function () {}).then(async function () {
     await applyCloudCollectionPatch(collection, patch);
-    cacheCloudArchive(await readCloudArchive());
+    var current = readArchiveCollection(collection) || [];
+    var upserts = new Map(patch.upsert.map(function (item) { return [String(item.id), item]; }));
+    var changed = new Set(patch.deleteIds.concat(Array.from(upserts.keys())));
+    var next = Array.from(upserts.values()).concat(current.filter(function (item) { return !changed.has(String(item.id)); }));
+    next.sort(function (a, b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); });
+    if (isCloudProxyEnabled()) privateArchive[collection] = next;
+    else localStorage.setItem(collection === 'records' ? RECORDS_KEY : NOTES_KEY, JSON.stringify(next));
+    return true;
   });
   return cloudWriteQueue;
 }
 async function saveRecords(records) {
-  var previous = readStoredCollection(RECORDS_KEY) || [];
+  var previous = readArchiveCollection('records') || [];
   if (isCloudConfigured()) {
-    try { await queueCloudCollectionPatch('records', collectionPatch(previous, records)); }
-    catch (error) { showToast(error.message); throw error; }
-    return;
+    return queueCloudCollectionPatch('records', collectionPatch(previous, records));
   }
   localStorage.setItem(RECORDS_KEY, JSON.stringify(records));
   return queueArchivePatch('records', collectionPatch(previous, records), SHARED_RECORDS_PENDING_KEY);
 }
 function getNotes() {
-  try {
-    var saved = JSON.parse(localStorage.getItem(NOTES_KEY));
-    if (Array.isArray(saved)) return saved;
-  } catch (e) {}
-  return [];
+  if (archiveAccessRequired) return [];
+  return readArchiveCollection('notes') || [];
 }
 async function saveNotes(notes) {
-  var previous = readStoredCollection(NOTES_KEY) || [];
+  var previous = readArchiveCollection('notes') || [];
   if (isCloudConfigured()) {
-    try { await queueCloudCollectionPatch('notes', collectionPatch(previous, notes)); }
-    catch (error) { showToast(error.message); throw error; }
-    return;
+    return queueCloudCollectionPatch('notes', collectionPatch(previous, notes));
   }
   localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
   return queueArchivePatch('notes', collectionPatch(previous, notes), SHARED_NOTES_PENDING_KEY);
@@ -169,51 +183,50 @@ async function readProjectArchive() {
   var response = await fetch(ARCHIVE_API_PATH, { headers:{ Accept:'application/json' }, cache:'no-store' });
   if (!response.ok) throw new Error('本地项目数据读取失败（' + response.status + '）');
   var archive = await response.json();
-  return {
-    records:Array.isArray(archive.records) ? archive.records : [],
-    notes:Array.isArray(archive.notes) ? archive.notes : []
-  };
+  if (!Array.isArray(archive.records) || !Array.isArray(archive.notes)) throw new Error('本地项目数据格式不正确');
+  return archive;
 }
 async function patchSharedArchive(payload) {
   var response = await fetch(ARCHIVE_API_PATH, { method:'PATCH', headers:{ 'Content-Type':'application/json' }, body:JSON.stringify(payload) });
   if (!response.ok) throw new Error('共享存储迁移失败（' + response.status + '）');
   return response.json();
 }
-async function syncArchiveFromCloud(localRecords, localNotes) {
+async function syncArchiveFromCloud() {
+  var archive;
   try {
-    var migrated = false;
-    var migrationState = await readCloudMigrationState();
-    if (!migrationState) {
-      var projectArchive = await readProjectArchive();
-      var cloudArchive = await migrateArchiveToCloud(projectArchive, getSettings().categories || []);
-      var cloudRecordIds = new Set(cloudArchive.records.map(function (item) { return String(item.id); }));
-      var cloudNoteIds = new Set(cloudArchive.notes.map(function (item) { return String(item.id); }));
-      var allRecordsUploaded = projectArchive.records.every(function (item) { return cloudRecordIds.has(String(item.id)); });
-      var allNotesUploaded = projectArchive.notes.every(function (item) { return cloudNoteIds.has(String(item.id)); });
-      if (!allRecordsUploaded || !allNotesUploaded) {
-        throw new Error('云端数据数量与本地不一致，迁移标记未写入');
-      }
-      migrationState = {
-        completedAt:new Date().toISOString(),
-        records:projectArchive.records.length,
-        notes:projectArchive.notes.length
-      };
-      await markCloudMigrationComplete(migrationState);
-      migrated = true;
-    }
-    var archive = await readCloudArchive();
-    cacheCloudArchive(archive);
-    localStorage.setItem(CLOUD_STORAGE_MIGRATION_KEY, JSON.stringify(migrationState));
-    localStorage.removeItem(SHARED_RECORDS_PENDING_KEY);
-    localStorage.removeItem(SHARED_NOTES_PENDING_KEY);
-    migrateLegacyMedia(archive.records).catch(function (error) { console.warn('[MyArchive] Legacy media migration failed:', error); });
-    return { ready:true, mode:'cloud', migrated:migrated, records:archive.records.length, notes:archive.notes.length };
+    archive = await readCloudArchive();
   } catch (error) {
+    archiveAccessRequired = error.status === 401;
     console.warn('[MyArchive] Supabase storage unavailable:', error);
-    if (!localRecords) localStorage.setItem(RECORDS_KEY, JSON.stringify(SEED_RECORDS));
-    if (!localNotes) localStorage.setItem(NOTES_KEY, '[]');
     return { ready:false, mode:'cloud', error:error };
   }
+  var migrated = false;
+  if (hasProjectFileServer && !isCloudProxyEnabled()) {
+    try {
+      var migrationState = await readCloudMigrationState();
+      if (!migrationState) {
+        var projectArchive = await readProjectArchive();
+        var cloudRecordIds = new Set(archive.records.map(function (item) { return String(item.id); }));
+        var cloudNoteIds = new Set(archive.notes.map(function (item) { return String(item.id); }));
+        var records = projectArchive.records.filter(function (item) { return item && item.id && !cloudRecordIds.has(String(item.id)); });
+        var notes = projectArchive.notes.filter(function (item) { return item && item.id && String(item.content || '').trim() && !cloudNoteIds.has(String(item.id)); });
+        archive = await migrateArchiveToCloud({ records:records, notes:notes }, getSettings().categories || []);
+        var savedRecordIds = new Set(archive.records.map(function (item) { return String(item.id); }));
+        var savedNoteIds = new Set(archive.notes.map(function (item) { return String(item.id); }));
+        if (!records.every(function (item) { return savedRecordIds.has(String(item.id)); }) || !notes.every(function (item) { return savedNoteIds.has(String(item.id)); })) {
+          throw new Error('部分本地数据尚未上传');
+        }
+        migrationState = { completedAt:new Date().toISOString(), records:records.length, notes:notes.length };
+        await markCloudMigrationComplete(migrationState);
+        migrated = records.length > 0 || notes.length > 0;
+      }
+      localStorage.setItem(CLOUD_STORAGE_MIGRATION_KEY, JSON.stringify(migrationState));
+    } catch (error) {
+      console.warn('[MyArchive] Local archive import failed:', error);
+    }
+  }
+  cacheCloudArchive(archive);
+  return { ready:true, mode:'cloud', migrated:migrated, records:archive.records.length, notes:archive.notes.length };
 }
 async function syncArchiveFromLocalProject(localRecords, localNotes) {
   try {
@@ -222,11 +235,15 @@ async function syncArchiveFromLocalProject(localRecords, localNotes) {
     if (firstMigration && localRecords) {
       var remoteRecordIds = new Set((archive.records || []).map(function (record) { return String(record.id); }));
       var seedIds = new Set(SEED_RECORDS.map(function (record) { return record.id; }));
-      var recordsToMigrate = localRecords.filter(function (record) { return !seedIds.has(record.id) || !archive.records.length || remoteRecordIds.has(String(record.id)); });
-      recordsPending = mergeCollectionPatches(recordsPending, { upsert:recordsToMigrate, deleteIds:[] });
+      var recordsToMigrate = localRecords.filter(function (record) { return !remoteRecordIds.has(String(record.id)) && (!seedIds.has(record.id) || (!archive.updatedAt && !archive.records.length)); });
+      recordsPending = mergeCollectionPatches({ upsert:recordsToMigrate, deleteIds:[] }, recordsPending);
     }
-    if (firstMigration && localNotes) notesPending = mergeCollectionPatches(notesPending, { upsert:localNotes, deleteIds:[] });
-    if (firstMigration && !localRecords && !(archive.records || []).length) recordsPending = mergeCollectionPatches(recordsPending, { upsert:SEED_RECORDS, deleteIds:[] });
+    if (firstMigration && localNotes) {
+      var remoteNoteIds = new Set(archive.notes.map(function (note) { return String(note.id); }));
+      var notesToMigrate = localNotes.filter(function (note) { return !remoteNoteIds.has(String(note.id)); });
+      notesPending = mergeCollectionPatches({ upsert:notesToMigrate, deleteIds:[] }, notesPending);
+    }
+    if (firstMigration && !localRecords && !archive.records.length && !archive.updatedAt) recordsPending = mergeCollectionPatches({ upsert:SEED_RECORDS, deleteIds:[] }, recordsPending);
     if (patchHasChanges(recordsPending)) payload.recordsPatch = recordsPending;
     if (patchHasChanges(notesPending)) payload.notesPatch = notesPending;
     if (payload.recordsPatch || payload.notesPatch) archive = await patchSharedArchive(payload);
@@ -234,18 +251,16 @@ async function syncArchiveFromLocalProject(localRecords, localNotes) {
     localStorage.setItem(NOTES_KEY, JSON.stringify(Array.isArray(archive.notes) ? archive.notes : []));
     localStorage.removeItem(SHARED_RECORDS_PENDING_KEY); localStorage.removeItem(SHARED_NOTES_PENDING_KEY);
     localStorage.setItem(SHARED_STORAGE_MIGRATION_KEY, JSON.stringify({ completedAt:new Date().toISOString() }));
-    migrateLegacyMedia(localRecords || archive.records || []).catch(function (error) { console.warn('[MyArchive] Legacy media migration failed:', error); });
     return { ready:true, mode:'local' };
   } catch (error) {
     console.warn('[MyArchive] Shared file storage unavailable:', error);
-    if (!localRecords) localStorage.setItem(RECORDS_KEY, JSON.stringify(SEED_RECORDS));
-    if (!localNotes) localStorage.setItem(NOTES_KEY, '[]');
     return { ready:false, mode:'local', error:error };
   }
 }
 async function syncArchiveFromProject() {
+  if (isCloudConfigured()) return syncArchiveFromCloud();
+  if (!hasProjectFileServer) return { ready:false, mode:'local' };
   var localRecords = readStoredCollection(RECORDS_KEY); var localNotes = readStoredCollection(NOTES_KEY);
-  if (isCloudConfigured()) return syncArchiveFromCloud(localRecords, localNotes);
   return syncArchiveFromLocalProject(localRecords, localNotes);
 }
 function localDateKey(value) {
@@ -254,33 +269,43 @@ function localDateKey(value) {
   return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0');
 }
 function noteDate(note) { return note.date || localDateKey(note.createdAt); }
-async function migrateClusteredNotes() {
-  if (localStorage.getItem(NOTES_SPREAD_MIGRATION_KEY)) return;
-  var notes = getNotes(); var groups = notes.reduce(function (result, note) { var date = noteDate(note); if (date) (result[date] || (result[date] = [])).push(note); return result; }, {}); var clusterDate = Object.keys(groups).sort(function (left, right) { return groups[right].length - groups[left].length; })[0]; var cluster = clusterDate && groups[clusterDate];
-  if (!cluster || cluster.length < 4) { localStorage.setItem(NOTES_SPREAD_MIGRATION_KEY, JSON.stringify({ completedAt:new Date().toISOString(), changed:0 })); return; }
-  localStorage.setItem(NOTES_SPREAD_BACKUP_KEY, JSON.stringify(notes));
-  var base = parseDateKey(clusterDate) || new Date(); var offsets = [1,3,6,10,15,21,29,38,49,62,77,94,113,135,160,188];
-  cluster.slice().sort(function (a, b) { return new Date(a.createdAt || 0) - new Date(b.createdAt || 0); }).forEach(function (note, index) { var explicit = explicitDateFromText(note.content, base); var target = explicit ? parseDateKey(explicit.date) : new Date(base.getFullYear(), base.getMonth(), base.getDate() - (offsets[index % offsets.length] + Math.floor(index / offsets.length) * 210)); var date = localDateKey(target); note.date = date; var original = new Date(note.createdAt || base); if (!Number.isFinite(original.getTime())) original = new Date(base); original.setFullYear(target.getFullYear(), target.getMonth(), target.getDate()); note.createdAt = original.toISOString(); });
-  await saveNotes(notes); localStorage.setItem(NOTES_SPREAD_MIGRATION_KEY, JSON.stringify({ completedAt:new Date().toISOString(), changed:cluster.length, sourceDate:clusterDate }));
-}
 function getSettings() {
-  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || { categories:[], deepseek:'', glm:'' }; } catch (e) { return { categories:[], deepseek:'', glm:'' }; }
+  var settings = { categories:[], deepseek:'', glm:'' };
+  try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY))); } catch (error) {}
+  if (isCloudProxyEnabled()) settings.categories = privateArchive.categories.slice();
+  return settings;
 }
 const ENV_AI_KEYS = {
-  deepseek:String(import.meta.env.VITE_DEEPSEEK_API_KEY || '').trim(),
-  glm:String(import.meta.env.VITE_GLM_API_KEY || '').trim()
+  deepseek:import.meta.env.DEV ? String(import.meta.env.VITE_DEEPSEEK_API_KEY || '').trim() : '',
+  glm:import.meta.env.DEV ? String(import.meta.env.VITE_GLM_API_KEY || '').trim() : ''
 };
+const AI_PROXY_ENABLED = import.meta.env.VITE_ARCHIVE_AI_PROXY === 'true';
+const DIRECT_AI_ALLOWED = import.meta.env.DEV || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
 function getAiKeys() {
+  var accessCode = AI_PROXY_ENABLED && getArchiveAccessCode();
+  if (accessCode) {
+    var credentials = { accessCode:accessCode };
+    return { deepseek:credentials, glm:credentials };
+  }
+  if (!DIRECT_AI_ALLOWED) return { deepseek:'', glm:'' };
   var settings = getSettings();
   return {
     deepseek:ENV_AI_KEYS.deepseek || String(settings.deepseek || '').trim(),
     glm:ENV_AI_KEYS.glm || String(settings.glm || '').trim()
   };
 }
-function saveSettings(settings) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+function saveSettings(settings) {
+  if (isCloudProxyEnabled()) {
+    var localCategories;
+    try { localCategories = JSON.parse(localStorage.getItem(SETTINGS_KEY))?.categories; } catch (error) {}
+    settings = Object.assign({}, settings, { categories:localCategories });
+  }
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
 async function saveCustomCategories(settings) {
   if (isCloudConfigured()) await upsertCloudCategories(settings.categories || []);
-  saveSettings(settings);
+  if (isCloudProxyEnabled()) privateArchive.categories = Array.from(new Set(privateArchive.categories.concat(settings.categories || [])));
+  else saveSettings(Object.assign({}, getSettings(), { categories:settings.categories }));
 }
 function allCategories() { return DEFAULT_CATEGORIES.concat(getSettings().categories || []).filter(function (item, index, arr) { return arr.indexOf(item) === index; }); }
 function getCurrentPage() { return document.body.dataset.page || 'home'; }
@@ -293,17 +318,23 @@ function openMediaDb() {
     request.onsuccess = function () { resolve(request.result); };
     request.onerror = function () { reject(request.error); };
   });
+  mediaDbPromise.catch(function () { mediaDbPromise = null; });
   return mediaDbPromise;
 }
 async function storeMedia(file) {
-  var item = { id:'media-' + Date.now() + '-' + Math.random().toString(36).slice(2,8), name:file.name, type:file.type || 'application/octet-stream', size:file.size, blob:file };
-  try { return await uploadSharedMedia(item); }
-  catch (error) {
-    console.warn('[MyArchive] Shared media upload failed, using browser storage:', error);
-    var db = await openMediaDb();
-    await new Promise(function (resolve, reject) { var tx = db.transaction('uploads', 'readwrite'); tx.objectStore('uploads').put(item); tx.oncomplete = resolve; tx.onerror = function () { reject(tx.error); }; });
-    return { id:item.id, name:item.name, type:item.type, size:item.size };
+  var item = { id:newArchiveId('media'), name:file.name, type:file.type || 'application/octet-stream', size:file.size, blob:file };
+  if (hasProjectFileServer) {
+    try { return await uploadSharedMedia(item); }
+    catch (error) { console.warn('[MyArchive] Shared media upload failed, using browser storage:', error); }
   }
+  var db = await openMediaDb();
+  await new Promise(function (resolve, reject) {
+    var tx = db.transaction('uploads', 'readwrite');
+    tx.objectStore('uploads').put(item);
+    tx.oncomplete = resolve;
+    tx.onabort = function () { reject(tx.error); };
+  });
+  return { id:item.id, name:item.name, type:item.type, size:item.size, browserOnly:true };
 }
 async function uploadSharedMedia(item) {
   var response = await fetch(MEDIA_API_PREFIX + encodeURIComponent(item.id), { method:'PUT', headers:{ 'Content-Type':item.type || 'application/octet-stream', 'X-Archive-File-Name':encodeURIComponent(item.name || item.id) }, body:item.blob });
@@ -314,40 +345,90 @@ async function getLocalStoredMedia(id) {
   var db = await openMediaDb();
   return new Promise(function (resolve, reject) { var req = db.transaction('uploads', 'readonly').objectStore('uploads').get(id); req.onsuccess = function () { resolve(req.result); }; req.onerror = function () { reject(req.error); }; });
 }
-async function getStoredMedia(id) {
-  try {
-    var response = await fetch(MEDIA_API_PREFIX + encodeURIComponent(id), { cache:'no-store' });
-    if (response.ok) {
-      var name = id; try { name = decodeURIComponent(response.headers.get('X-Archive-File-Name') || id); } catch {}
-      var blob = await response.blob(); return { id:id, name:name, type:blob.type, size:blob.size, blob:blob };
-    }
-    if (response.status !== 404) throw new Error('附件读取失败（' + response.status + '）');
-  } catch (error) { console.warn('[MyArchive] Shared media read failed:', error); }
-  var localItem = await getLocalStoredMedia(id);
-  if (localItem && localItem.blob) uploadSharedMedia(localItem).catch(function () {});
-  return localItem;
+async function migrateLegacyMedia(records) {
+  var linked = new Set((records || []).flatMap(function (record) {
+    return (record.files || []).concat(record.photos || []).map(function (item) { return item && item.id; }).filter(Boolean);
+  }));
+  if (!linked.size) return;
+  var db = await openMediaDb();
+  var localIds = await new Promise(function (resolve, reject) {
+    var request = db.transaction('uploads', 'readonly').objectStore('uploads').getAllKeys();
+    request.onsuccess = function () { resolve(request.result); };
+    request.onerror = function () { reject(request.error); };
+  });
+  for (var id of localIds) {
+    if (!linked.has(id)) continue;
+    var response = await fetch(MEDIA_API_PREFIX + encodeURIComponent(id), { method:'HEAD', cache:'no-store' });
+    if (response.status !== 404) continue;
+    var item = await getLocalStoredMedia(id);
+    if (item && item.blob) await uploadSharedMedia(item);
+  }
 }
-async function getMediaUrl(id) {
-  var item = await getStoredMedia(id);
-  return item && item.blob ? URL.createObjectURL(item.blob) : '';
+async function getStoredMedia(id) {
+  if (!id) return null;
+  if (hasProjectFileServer) {
+    try {
+      var response = await fetch(MEDIA_API_PREFIX + encodeURIComponent(id), { cache:'no-store' });
+      var header = response.headers.get('X-Archive-File-Name');
+      if (response.ok && header) {
+        var name = id;
+        try { name = decodeURIComponent(header); } catch {}
+        var blob = await response.blob();
+        return { id:id, name:name, type:blob.type, size:blob.size, blob:blob };
+      }
+      if (!response.ok && response.status !== 404) throw new Error('附件读取失败（' + response.status + '）');
+    } catch (error) { console.warn('[MyArchive] Shared media read failed:', error); }
+  }
+  var localItem = await getLocalStoredMedia(id);
+  if (hasProjectFileServer && localItem && localItem.blob) uploadSharedMedia(localItem).catch(function () {});
+  return localItem;
 }
 async function deleteMedia(id) {
   if (!id) return;
-  try { await fetch(MEDIA_API_PREFIX + encodeURIComponent(id), { method:'DELETE' }); } catch (error) { console.warn('[MyArchive] Shared media delete failed:', error); }
+  if (hasProjectFileServer) {
+    var response = await fetch(MEDIA_API_PREFIX + encodeURIComponent(id), { method:'DELETE' });
+    if (!response.ok && response.status !== 404) throw new Error('附件文件清理失败（' + response.status + '）');
+  }
   var db = await openMediaDb();
-  await new Promise(function (resolve, reject) { var tx = db.transaction('uploads', 'readwrite'); tx.objectStore('uploads').delete(id); tx.oncomplete = resolve; tx.onerror = function () { reject(tx.error); }; });
+  await new Promise(function (resolve, reject) { var tx = db.transaction('uploads', 'readwrite'); tx.objectStore('uploads').delete(id); tx.oncomplete = resolve; tx.onabort = function () { reject(tx.error); }; });
 }
-async function migrateLegacyMedia(records) {
-  var attachments = [];
-  (records || []).forEach(function (record) {
-    (record.files || []).concat(record.photos || []).forEach(function (item) { if (item && typeof item === 'object' && item.id && !attachments.some(function (saved) { return saved.id === item.id; })) attachments.push(item); });
-  });
-  await Promise.allSettled(attachments.map(async function (attachment) {
-    var existing = await fetch(MEDIA_API_PREFIX + encodeURIComponent(attachment.id), { method:'HEAD', cache:'no-store' });
-    if (existing.ok) return;
-    var localItem = await getLocalStoredMedia(attachment.id);
-    if (localItem && localItem.blob) await uploadSharedMedia(localItem);
+async function cleanUpMedia(items) {
+  var referenced = new Set(getRecords().flatMap(function (record) {
+    return (record.files || []).concat(record.photos || []).map(function (item) { return item && item.id; });
   }));
+  var removable = items.filter(function (item) { return item && item.id && !referenced.has(item.id); });
+  var results = await Promise.allSettled(removable.map(function (item) { return deleteMedia(item.id); }));
+  results.forEach(function (result) {
+    if (result.status === 'rejected') console.warn('[MyArchive] Media cleanup failed:', result.reason);
+  });
+}
+function legacyMediaUrl(value) {
+  if (typeof value !== 'string' || !/^https?:\/\/|^data:image\//i.test(value)) return '';
+  return value;
+}
+function photoPreviewAttributes(photo) {
+  return photo && photo.id ? ' data-preview-id="' + esc(photo.id) + '"' : ' data-preview-url="' + esc(legacyMediaUrl(photo)) + '"';
+}
+function releaseMediaPreviews(root) {
+  root.querySelectorAll('[data-object-url]').forEach(function (item) { URL.revokeObjectURL(item.dataset.objectUrl); });
+}
+function renderMediaPreviews(root) {
+  root.querySelectorAll('[data-preview-id], [data-preview-url]').forEach(async function (item) {
+    try {
+      var url = item.dataset.previewUrl;
+      if (item.dataset.previewId) {
+        var stored = await getStoredMedia(item.dataset.previewId);
+        if (!item.isConnected) return;
+        if (stored && stored.blob) {
+          url = URL.createObjectURL(stored.blob);
+          item.dataset.objectUrl = url;
+        } else item.title = '当前浏览器无法读取照片原文件';
+      }
+      if (url) item.style.backgroundImage = 'url(' + JSON.stringify(url) + ')';
+    } catch (error) {
+      item.title = '当前浏览器无法读取照片原文件';
+    }
+  });
 }
 function showToast(message) {
   var toast = document.getElementById('toast'); if (!toast) return;
@@ -367,7 +448,7 @@ function getCompanionDays(records) {
   return Math.max(1, Math.floor((today - firstDay) / 86400000) + 1);
 }
 
-function navMarkup(active) {
+function navMarkup(active, storageStatus) {
   var items = [
     ['home','home','首页','/'], ['record','pen-line','开始记录','/record'], ['library','library-big','我的记录','/library'], ['chat','message-circle','AI 对话','/chat'], ['notes','notebook-pen','我的随手记','/notes'], ['growth','radar','成长画像','/growth'], ['atlas','orbit','事件星球','/atlas'], ['calendar','calendar-days','日历','/calendar']
   ];
@@ -375,28 +456,29 @@ function navMarkup(active) {
   items.forEach(function (item) { html += '<a class="nav-item ' + (active === item[0] ? 'active' : '') + '" href="' + item[3] + '" title="' + item[2] + '" aria-label="' + item[2] + '"><span class="nav-icon"><i data-lucide="' + item[1] + '"></i></span><span>' + item[2] + '</span></a>'; });
   html += '</nav>';
   var spaceName = isCloudConfigured() ? '共享云空间' : '本地空间';
-  var spaceDetail = isCloudConfigured() ? '云端已连接' : '本机存储';
+  var spaceDetail = archiveAccessRequired ? '需要访问码' : storageStatus.ready ? (isCloudConfigured() ? '云端已连接' : '本机存储') : isCloudProxyEnabled() ? '云端暂不可用' : '浏览器缓存';
   html += '<div class="sidebar-foot"><a class="user-mini" href="#" id="sidebar-space"><div class="avatar"><i data-lucide="database"></i></div><div><strong>' + spaceName + '</strong><span>' + spaceDetail + '</span></div><i data-lucide="arrow-right" aria-hidden="true"></i></a></div>';
   return html;
 }
 function topbarMarkup(active) {
   var labels = { home:'首页', record:'开始记录', chat:'与 AI 对话', atlas:'事件星球', library:'我的记录', notes:'我的随手记', calendar:'日历视图', growth:'个人成长画像', detail:'记录详情', settings:'设置' };
-  return '<div class="breadcrumb"><strong>' + (labels[active] || '') + '</strong></div><div class="top-actions"><a class="icon-button top-search" href="/library" title="搜索记录" aria-label="搜索记录"><i data-lucide="search"></i></a><a class="top-record" href="/record"><i data-lucide="plus"></i><span>开始记录</span></a><button class="icon-button" id="top-space" title="数据空间" aria-label="数据空间"><i data-lucide="database"></i></button></div>';
+  return '<div class="breadcrumb"><strong>' + (labels[active] || '') + '</strong></div><div class="top-actions"><a class="icon-button top-search" href="/library" title="搜索记录" aria-label="搜索记录"><i data-lucide="search"></i></a><a class="top-record" href="/record"><i data-lucide="plus"></i><span>开始记录</span></a><button class="icon-button" id="top-space" title="数据空间" aria-label="数据空间"><i data-lucide="database"></i></button><a class="icon-button" href="/settings" title="设置" aria-label="设置"' + (active === 'settings' ? ' aria-current="page"' : '') + '><i data-lucide="settings-2"></i></a></div>';
 }
-function initShell() {
+function initShell(storageStatus) {
   var page = getCurrentPage();
   var sidebar = document.getElementById('sidebar'); var topbar = document.getElementById('topbar');
-  if (sidebar) { sidebar.innerHTML = navMarkup(page); var space = document.getElementById('sidebar-space'); if (space) space.addEventListener('click', function (e) { e.preventDefault(); openStorageStatus(); }); }
-  if (topbar) { topbar.innerHTML = topbarMarkup(page); var spaceButton = document.getElementById('top-space'); if (spaceButton) spaceButton.addEventListener('click', openStorageStatus); }
+  if (sidebar) { sidebar.innerHTML = navMarkup(page, storageStatus); var space = document.getElementById('sidebar-space'); if (space) space.addEventListener('click', function (e) { e.preventDefault(); openStorageStatus(storageStatus); }); }
+  if (topbar) { topbar.innerHTML = topbarMarkup(page); var spaceButton = document.getElementById('top-space'); if (spaceButton) spaceButton.addEventListener('click', function () { openStorageStatus(storageStatus); }); }
 }
-function openStorageStatus() {
+function openStorageStatus(storageStatus) {
   var wrap = document.getElementById('global-modals'); if (!wrap) return;
-  if (!isCloudConfigured()) {
-    wrap.innerHTML = '<div class="overlay open"><div class="modal"><div class="modal-head"><h2>本地空间</h2><button class="close-button" id="close-space" type="button" aria-label="关闭">×</button></div><p>当前未配置云数据库，事件和随手记保存在本机项目中。</p></div></div>';
-    document.getElementById('close-space').addEventListener('click', function () { wrap.innerHTML = ''; });
-    return;
-  }
-  wrap.innerHTML = '<div class="overlay open"><div class="modal"><div class="modal-head"><h2>共享云空间</h2><button class="close-button" id="close-space" type="button" aria-label="关闭">×</button></div><p>当前项目使用唯一一套共享数据。</p><div class="cloud-state"><span></span>事件与随手记从 Supabase 读取</div></div></div>';
+  var cloud = storageStatus.mode === 'cloud';
+  var title = cloud ? '共享云空间' : '本地空间';
+  var message = cloud ? '事件和随手记通过 Supabase 在设备间同步。' : '事件和随手记保存在本机项目中。';
+  if (!storageStatus.ready) message = isCloudProxyEnabled() ? '暂时无法读取云端档案，请稍后刷新重试。' : cloud ? '云端暂不可用，当前显示浏览器缓存。请在云端恢复后重试保存。' : '项目共享存储暂不可用，事件和随手记保存在当前浏览器。';
+  if (!storageStatus.ready && isCloudProxyEnabled()) message = '暂时无法访问云端数据，请稍后刷新重试。';
+  if (archiveAccessRequired) message = '请前往<a href="/settings">设置</a>填写共享空间访问码。';
+  wrap.innerHTML = '<div class="overlay open"><div class="modal" role="dialog" aria-modal="true" aria-label="' + title + '"><div class="modal-head"><h2>' + title + '</h2><button class="close-button" id="close-space" type="button" aria-label="关闭">×</button></div><p>' + message + '</p></div></div>';
   document.getElementById('close-space').addEventListener('click', function () { wrap.innerHTML = ''; });
 }
 
@@ -408,11 +490,11 @@ function categoryClass(category) {
 }
 function calendarTone(category) {
   if (category === '随手记') return 'note';
+  if (/体育/.test(category || '')) return 'sport';
   if (/学术|竞赛/.test(category || '')) return 'academic';
   if (/研究|探究|探索|研学/.test(category || '')) return 'research';
   if (/领导|实习/.test(category || '')) return 'leadership';
   if (/艺术/.test(category || '')) return 'art';
-  if (/体育/.test(category || '')) return 'sport';
   return 'other';
 }
 function collectCalendarMarks(records, notes) {
@@ -424,9 +506,9 @@ function collectCalendarMarks(records, notes) {
 }
 function calendarDots(mark) { return mark ? '<span class="calendar-dot-group" aria-hidden="true">' + mark.tones.slice(0,4).map(function (tone) { return '<i class="calendar-dot ' + tone + '"></i>'; }).join('') + '</span>' : ''; }
 function recordCard(record) {
-  var firstPhoto = record.photos && record.photos[0]; var cover = typeof firstPhoto === 'string' ? firstPhoto : '';
-  var image = cover ? '<div class="record-media" style="background-image:url(\'' + esc(cover) + '\')"></div>' : '';
-  return '<a class="record-card" href="/detail?id=' + encodeURIComponent(record.id) + '">' + image + '<div class="record-card-top"><span class="tag ' + categoryClass(record.category) + '">' + esc(record.category || '待分类') + '</span><span class="small-link">打开 ↗</span></div><h3>' + esc(record.title || '未命名经历') + '</h3><p>' + esc(record.aiDescription || record.description || '这段经历还没有描述。') + '</p><div class="record-meta"><span>◷ ' + dateLabel(record.date) + '</span><span>▱ ' + ((record.files || []).length + (record.photos || []).length) + ' 个附件</span></div></a>';
+  var firstPhoto = record.photos && record.photos[0];
+  var image = firstPhoto ? '<div class="record-media"' + photoPreviewAttributes(firstPhoto) + '></div>' : '';
+  return '<a class="record-card" href="/detail?id=' + encodeURIComponent(record.id) + '">' + image + '<div class="record-card-top"><span class="tag ' + categoryClass(record.category) + '">' + esc(record.category || '待分类') + '</span><span class="small-link">打开 ↗</span></div><h3>' + esc(record.title || '未命名经历') + '</h3><p>' + esc(record.aiDescription || record.description || '这段经历还没有描述。') + '</p><div class="record-meta"><span>◷ ' + esc(dateLabel(record.date)) + '</span><span>▱ ' + ((record.files || []).length + (record.photos || []).length) + ' 个附件</span></div></a>';
 }
 
 function initHome() {
@@ -434,54 +516,111 @@ function initHome() {
   var notes = getNotes();
   document.querySelector('[data-stat="total"]').textContent = records.length;
   document.querySelector('[data-stat="days"]').textContent = getCompanionDays(records);
-  document.getElementById('recent-records').innerHTML = records.slice().sort(function (a,b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); }).slice(0,4).map(recordCard).join('');
+  var recentRecords = document.getElementById('recent-records');
+  recentRecords.innerHTML = records.slice().sort(function (a,b) { return new Date(b.createdAt || 0) - new Date(a.createdAt || 0); }).slice(0,4).map(recordCard).join('');
+  renderMediaPreviews(recentRecords);
   renderHomeCalendar(records, notes);
   var noteForm = document.getElementById('home-note-form');
   var noteInput = document.getElementById('home-note-input');
+  var saveButton = noteForm.querySelector('button[type="submit"]');
   noteForm.addEventListener('submit', async function (event) {
     event.preventDefault();
-    var content = noteInput.value.trim();
+    if (saveButton.disabled) return;
+    var draft = noteInput.value;
+    var content = draft.trim();
     if (!content) { showToast('先写下一点想法再保存'); noteInput.focus(); return; }
     var createdAt = new Date();
     var nextNotes = getNotes();
-    nextNotes.unshift({ id:'note-' + Date.now(), content:content, date:localDateKey(createdAt), createdAt:createdAt.toISOString() });
+    nextNotes.unshift({ id:newArchiveId('note'), content:content, date:localDateKey(createdAt), createdAt:createdAt.toISOString() });
+    saveButton.disabled = true;
     try {
-      await saveNotes(nextNotes);
-      noteInput.value = '';
+      var shared = await saveNotes(nextNotes);
+      if (noteInput.value === draft) noteInput.value = '';
       renderHomeCalendar(getRecords(), getNotes());
-      showToast('随手记已保存');
-    } catch (error) {}
+      showToast(shared ? '随手记已保存' : '随手记已保存到当前浏览器');
+    } catch (error) { showToast('随手记保存失败：' + error.message); }
+    finally { saveButton.disabled = false; }
   });
   setupNoteVoice(document.getElementById('home-note-voice'), document.getElementById('home-note-voice-status'), noteInput);
 }
 
-function setupNoteVoice(button, status, target) {
-  var recorder; var chunks = []; var stream; var startedAt; var clock; var limitTimer; var transcribing = false;
+function setupNoteVoice(button, status, target, recordMode) {
+  var recorder;
+  var label = recordMode ? button.querySelector('span') : null;
+  var field = recordMode ? button.closest('.capture-field') : null;
+  var idleLabel = button.getAttribute('aria-label');
+  var idleText = label && label.textContent;
+
+  function setRecording(recording) {
+    button.classList.toggle('recording', recording);
+    button.setAttribute('aria-pressed', String(recording));
+    button.setAttribute('aria-label', recording ? '停止录音并转写' : idleLabel);
+    if (field) field.classList.toggle('is-recording', recording);
+    if (label) label.textContent = recording ? '停止并识别' : idleText;
+  }
+
   button.addEventListener('click', async function () {
-    if (transcribing) return;
     if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
+    if (button.disabled) return;
+    var aiKeys = getAiKeys();
+    if (!aiKeys.glm) {
+      status.textContent = '请先在设置中连接语音模型';
+      showToast(status.textContent);
+      return;
+    }
     if (!navigator.mediaDevices || !window.MediaRecorder) { showToast('当前浏览器不支持录音'); return; }
+    var stream;
+    button.disabled = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio:true });
-      chunks = []; startedAt = Date.now(); recorder = new MediaRecorder(stream); var activeRecorder = recorder; var activeStream = stream; var activeChunks = chunks;
-      recorder.ondataavailable = function (event) { if (event.data.size) activeChunks.push(event.data); };
+      var chunks = [];
+      var activeRecorder = new MediaRecorder(stream);
+      var startedAt = Date.now();
+      var clock;
+      var limitTimer;
+      var captureFailed = false;
+      recorder = activeRecorder;
+      recorder.ondataavailable = function (event) { if (event.data.size) chunks.push(event.data); };
+      recorder.onerror = function () { captureFailed = true; };
       recorder.onstop = async function () {
-        clearInterval(clock); clearTimeout(limitTimer); activeStream.getTracks().forEach(function (track) { track.stop(); }); stream = null; button.classList.remove('recording'); button.setAttribute('aria-label', '语音转文字'); button.setAttribute('aria-pressed', 'false'); transcribing = true; button.disabled = true;
-        var aiKeys = getAiKeys();
-        if (!aiKeys.glm) { status.textContent = '请先在设置中填写 GLM Key'; showToast('录音已完成，配置 GLM Key 后可转成文字'); transcribing = false; button.disabled = false; return; }
+        clearInterval(clock);
+        clearTimeout(limitTimer);
+        stream.getTracks().forEach(function (track) { track.stop(); });
+        setRecording(false);
+        button.disabled = true;
         try {
+          if (captureFailed || !chunks.length) throw new Error('没有收到录音内容');
           status.textContent = '正在转成文字…';
-          var blob = new Blob(activeChunks, { type:activeRecorder.mimeType || 'audio/webm' });
-          var transcript = await transcribeAudioSequentially(aiKeys.glm, await audioBlobToWav(blob), { filename:'quick-note.wav', onProgress:function (index, total) { status.textContent = total > 1 ? '识别第 ' + index + ' / ' + total + ' 段…' : '正在转成文字…'; } });
+          var blob = new Blob(chunks, { type:activeRecorder.mimeType || 'audio/webm' });
+          var transcript = await transcribeAudioSequentially(aiKeys.glm, await audioBlobToWav(blob), {
+            filename:recordMode ? 'experience-recording.wav' : 'quick-note.wav',
+            onProgress:function (index, total) { status.textContent = total > 1 ? '识别第 ' + index + ' / ' + total + ' 段…' : '正在转成文字…'; }
+          });
           target.value = [target.value.trim(), transcript].filter(Boolean).join('\n');
-          target.dispatchEvent(new Event('input', { bubbles:true })); status.textContent = '已加入文本框'; target.focus();
+          target.dispatchEvent(new Event('input', { bubbles:true }));
+          if (recordMode) target.dispatchEvent(new Event('blur'));
+          status.textContent = '已加入文本框';
+          target.focus();
         } catch (error) { status.textContent = '转写失败'; showToast('语音转写失败：' + error.message); }
-        finally { transcribing = false; button.disabled = false; }
+        finally { button.disabled = false; }
       };
-      recorder.start(1000); button.classList.add('recording'); button.setAttribute('aria-label', '停止录音'); button.setAttribute('aria-pressed', 'true'); status.textContent = '正在录音 · 00:00';
-      clock = setInterval(function () { var seconds = Math.floor((Date.now() - startedAt) / 1000); status.textContent = '正在录音 · ' + String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0'); }, 1000);
+      function updateRecordingClock() {
+        var seconds = Math.floor((Date.now() - startedAt) / 1000);
+        status.textContent = '正在录音 · ' + String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0') + (recordMode ? ' / 10:00' : '');
+      }
+      recorder.start(1000);
+      setRecording(true);
+      button.disabled = false;
+      updateRecordingClock();
+      clock = setInterval(updateRecordingClock, 1000);
       limitTimer = setTimeout(function () { if (activeRecorder.state === 'recording') activeRecorder.stop(); }, 600000);
-    } catch (error) { if (stream) stream.getTracks().forEach(function (track) { track.stop(); }); stream = null; button.classList.remove('recording'); button.setAttribute('aria-label', '语音转文字'); button.setAttribute('aria-pressed', 'false'); status.textContent = '无法使用麦克风'; showToast('请检查浏览器的麦克风权限'); }
+    } catch (error) {
+      if (stream) stream.getTracks().forEach(function (track) { track.stop(); });
+      setRecording(false);
+      button.disabled = false;
+      status.textContent = '无法使用麦克风';
+      showToast('请检查浏览器的麦克风权限');
+    }
   });
 }
 
@@ -509,6 +648,31 @@ function fillCategories(select) { select.innerHTML = '<option value="">请先选
 function fileList(input, target) {
   target.innerHTML = Array.from(input.files || []).map(function (file) { return '<div class="file-chip"><span>' + esc(file.name) + '</span><span>' + Math.max(1, Math.round(file.size / 1024)) + ' KB</span></div>'; }).join('');
 }
+function validateUploads(field, files, existingCount) {
+  if (field === 'photos' && files.length + existingCount > 12) throw new Error('每条记录最多上传 12 张照片');
+  files.forEach(function (file) {
+    if (!file.size) throw new Error(file.name + ' 是空文件');
+    if (field === 'files' && !/\.(pdf|docx?)$/i.test(file.name)) throw new Error('文档仅支持 PDF、DOC 或 DOCX');
+    if (field === 'files' && file.size > 20 * 1024 * 1024) throw new Error(file.name + ' 超过 20 MB');
+    if (field === 'photos' && !file.type.startsWith('image/') && !/\.(heic|heif|jpe?g|png)$/i.test(file.name)) throw new Error(file.name + ' 不是支持的图片');
+  });
+}
+function bindUploadPicker(input, field, target) {
+  function update() {
+    try { validateUploads(field, Array.from(input.files), 0); }
+    catch (error) { input.value = ''; showToast(error.message); }
+    fileList(input, target);
+  }
+  input.addEventListener('change', update);
+  var dropzone = input.labels[0];
+  dropzone.addEventListener('dragover', function (event) { event.preventDefault(); });
+  dropzone.addEventListener('drop', function (event) {
+    event.preventDefault();
+    if (!event.dataTransfer.files.length) return;
+    input.files = event.dataTransfer.files;
+    update();
+  });
+}
 function explicitDateFromText(text, referenceDate) {
   var source = String(text || ''); var reference = new Date(referenceDate || Date.now()); reference.setHours(0, 0, 0, 0);
   function validDate(year, month, day, evidence) { var value = new Date(year, month - 1, day); return value.getFullYear() === year && value.getMonth() === month - 1 && value.getDate() === day ? { date:localDateKey(value), evidence:evidence } : null; }
@@ -528,22 +692,12 @@ function initRecord() {
   var category = document.getElementById('event-category'); fillCategories(category);
   var dateInput = document.getElementById('event-date'); var descriptionBox = document.getElementById('event-description'); dateInput.value = localDateKey(new Date());
   dateInput.addEventListener('change', function () { dateInput.dataset.userChanged = 'true'; });
-  descriptionBox.addEventListener('blur', function () { if (dateInput.dataset.userChanged === 'true') return; var inferred = explicitDateFromText(descriptionBox.value, new Date()); if (inferred) { dateInput.value = inferred.date; dateInput.dataset.textEvidence = inferred.evidence; showToast('已根据“' + inferred.evidence + '”调整活动时间'); } });
+  descriptionBox.addEventListener('blur', function () { if (dateInput.dataset.userChanged === 'true') return; var inferred = explicitDateFromText(descriptionBox.value, new Date()); if (inferred) { dateInput.value = inferred.date; dateInput.dataset.textEvidence = inferred.evidence; showToast('已根据“' + inferred.evidence + '”调整活动时间'); } else if (dateInput.dataset.textEvidence) { dateInput.value = localDateKey(new Date()); delete dateInput.dataset.textEvidence; } });
   var documentInput = document.getElementById('document-input'); var photoInput = document.getElementById('photo-input');
-  documentInput.addEventListener('change', function () { fileList(documentInput, document.getElementById('document-list')); });
-  photoInput.addEventListener('change', function () { fileList(photoInput, document.getElementById('photo-list')); });
+  bindUploadPicker(documentInput, 'files', document.getElementById('document-list'));
+  bindUploadPicker(photoInput, 'photos', document.getElementById('photo-list'));
   document.getElementById('add-category').addEventListener('click', async function () { var name = window.prompt('创建一个新的活动分类'); if (name && name.trim()) { var settings = getSettings(); settings.categories = (settings.categories || []).concat(name.trim()).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(settings); fillCategories(category); category.value = name.trim(); showToast('已添加自定义分类'); } catch (error) { showToast(error.message); } } });
-  var voiceButton = document.getElementById('voice-button'); var voiceStatus = document.getElementById('voice-status'); var captureField = voiceButton.closest('.capture-field'); var voiceLabel = voiceButton.querySelector('span'); var recorder; var voiceChunks = []; var voiceLimitTimer; var voiceClock;
-  voiceButton.addEventListener('click', async function () {
-    if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
-    if (!navigator.mediaDevices || !window.MediaRecorder) { showToast('当前浏览器不支持录音'); return; }
-    try {
-      var stream = await navigator.mediaDevices.getUserMedia({ audio:true }); voiceChunks = []; recorder = new MediaRecorder(stream); var startedAt = Date.now();
-      recorder.ondataavailable = function (event) { if (event.data.size) voiceChunks.push(event.data); };
-      recorder.onstop = async function () { clearTimeout(voiceLimitTimer); clearInterval(voiceClock); stream.getTracks().forEach(function (track) { track.stop(); }); voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceButton.setAttribute('aria-label', '开始录音'); var aiKeys = getAiKeys(); if (!aiKeys.glm) { voiceStatus.textContent = '录音已完成 · 请先在设置中填入 GLM Key 以识别'; return; } try { voiceStatus.textContent = '正在转换录音…'; var blob = new Blob(voiceChunks, { type:recorder.mimeType || 'audio/webm' }); var wavBlob = await audioBlobToWav(blob); var transcript = await transcribeAudioSequentially(aiKeys.glm, wavBlob, { onProgress:function (index, total) { voiceStatus.textContent = total > 1 ? '正在按顺序识别第 ' + index + ' / ' + total + ' 段…' : '正在识别录音…'; } }); descriptionBox.value = [descriptionBox.value, transcript].filter(Boolean).join('\n'); voiceStatus.textContent = '识别完成 · 已按原顺序加入文字'; descriptionBox.dispatchEvent(new Event('blur')); } catch (error) { voiceStatus.textContent = '识别失败：' + error.message; } };
-      recorder.start(1000); voiceButton.classList.add('recording'); captureField.classList.add('is-recording'); voiceLabel.textContent = '停止并识别'; voiceButton.setAttribute('aria-label', '停止录音并识别'); voiceStatus.textContent = '正在录音 · 00:00 / 10:00'; voiceClock = setInterval(function () { var seconds = Math.floor((Date.now() - startedAt) / 1000); var min = String(Math.floor(seconds / 60)).padStart(2,'0'); var sec = String(seconds % 60).padStart(2,'0'); voiceStatus.textContent = '正在录音 · ' + min + ':' + sec + ' / 10:00'; }, 1000); voiceLimitTimer = setTimeout(function () { if (recorder.state === 'recording') recorder.stop(); }, 600000);
-    } catch (error) { voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceStatus.textContent = '无法使用麦克风，请检查浏览器权限'; }
-  });
+  setupNoteVoice(document.getElementById('voice-button'), document.getElementById('voice-status'), descriptionBox, true);
   document.getElementById('record-form').addEventListener('submit', function (e) { e.preventDefault(); submitRecord(); });
 }
 async function audioBlobToWav(blob) {
@@ -561,6 +715,25 @@ async function audioBlobToWav(blob) {
 }
 function writeWavString(view, offset, value) { for (var i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i)); }
 function fileToDataUrl(file) { return new Promise(function (resolve, reject) { var reader = new FileReader(); reader.onload = function () { resolve(reader.result); }; reader.onerror = function () { reject(reader.error); }; reader.readAsDataURL(file); }); }
+async function imageForAnalysis(file, credentials) {
+  if (!credentials?.accessCode || (/^image\/(?:jpeg|png|webp)$/.test(file.type) && file.size <= 2800000)) {
+    return fileToDataUrl(file);
+  }
+  var image = await createImageBitmap(file);
+  try {
+    var scale = Math.min(1, 1600 / Math.max(image.width, image.height));
+    var canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    var context = canvas.getContext('2d', { alpha:false });
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/jpeg', 0.84);
+  } finally {
+    image.close();
+  }
+}
 function parseModelJson(raw) { var value = String(raw || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim(); return JSON.parse(value); }
 function localRetrievalSummary(description, photoInsights) {
   var source = String(description || '').trim();
@@ -580,32 +753,118 @@ async function generateEventSynthesis(input) {
   } else if (input.description) analyses.push({ type:'text', result:input.description });
   if (aiKeys.glm) {
     for (var photoIndex = 0; photoIndex < input.photos.length; photoIndex += 1) {
-      try { var dataUrl = await fileToDataUrl(input.photos[photoIndex]); var photoResult = await analyzeMediaWithGlm(aiKeys.glm, { prompt:'只描述这张活动照片中可见的事实：场景、人物、物品、文字和动作。不要推断身份、品牌或事件结果；不确定内容要明确说明。', dataUrl:dataUrl }); photoInsights.push(photoResult); analyses.push({ type:'photo', name:input.photos[photoIndex].name, result:photoResult }); } catch (error) { analyses.push({ type:'photo', name:input.photos[photoIndex].name, warning:'照片分析失败：' + error.message }); }
+      try { var dataUrl = await imageForAnalysis(input.photos[photoIndex], aiKeys.glm); var photoResult = await analyzeMediaWithGlm(aiKeys.glm, { prompt:'只描述这张活动照片中可见的事实：场景、人物、物品、文字和动作。不要推断身份、品牌或事件结果；不确定内容要明确说明。', dataUrl:dataUrl }); photoInsights.push(photoResult); analyses.push({ type:'photo', name:input.photos[photoIndex].name, result:photoResult }); } catch (error) { analyses.push({ type:'photo', name:input.photos[photoIndex].name, warning:'照片分析失败：' + error.message }); }
     }
   }
-  input.documents.forEach(function (document) { analyses.push({ type:'document', name:document.name, note:'文件已保存，当前摘要仅使用文件名作为检索线索' }); });
-  var fallbackDescription = localRetrievalSummary(input.description, photoInsights); var fallback = { title:input.title || fallbackDescription.replace(/[。！？].*$/, '').slice(0, 28) || '一段新的经历', category:input.category || inferCategoryFromText(input.description), date:input.date || localDateKey(new Date()), aiDescription:fallbackDescription, keywords:[], uncertainties:[] };
+  var documentExcerpts = [];
+  for (var file of input.documents) {
+    if (!aiKeys.glm) continue;
+    try {
+      var text = await extractDocumentWithGlm(aiKeys.glm, file);
+      documentExcerpts.push(file.name + '：' + text.replace(/\s+/g, ' ').slice(0, 200));
+      analyses.push({ type:'document', name:file.name, result:text.slice(0, 10000) });
+    } catch (error) {
+      analyses.push({ type:'document', name:file.name, warning:'文档正文读取失败：' + error.message });
+    }
+  }
+  var sourceText = input.description || documentExcerpts.join('；');
+  var fallbackDescription = localRetrievalSummary(sourceText, photoInsights); var fallback = { title:input.title || fallbackDescription.replace(/[。！？].*$/, '').slice(0, 28) || '一段新的经历', category:input.category || inferCategoryFromText(sourceText), date:input.date || localDateKey(new Date()), aiDescription:fallbackDescription, keywords:[], uncertainties:analyses.filter(function (item) { return item.warning; }).map(function (item) { return [item.name, item.warning].filter(Boolean).join('：'); }) };
   if (!aiKeys.deepseek) return fallback;
   try {
     var raw = await synthesizeEventForRetrieval(aiKeys.deepseek, { title:input.title, category:input.category, date:input.date, dateSource:input.dateSource, description:input.description, categories:allCategories() }, analyses); var parsed = parseModelJson(raw); var allowedCategories = allCategories(); return { title:String(parsed.title || fallback.title).trim(), category:allowedCategories.indexOf(parsed.category) >= 0 ? parsed.category : fallback.category, date:input.date, aiDescription:String(parsed.aiDescription || fallback.aiDescription).trim(), keywords:Array.isArray(parsed.keywords) ? parsed.keywords.slice(0,12) : [], uncertainties:Array.isArray(parsed.uncertainties) ? parsed.uncertainties.filter(function (item) { return !/时间|日期/.test(item); }) : fallback.uncertainties };
   } catch (error) { showToast('AI 摘要生成失败，已保存事实型本地摘要'); return fallback; }
 }
-function submitRecord() {
-  var title = document.getElementById('event-title').value.trim(); var category = document.getElementById('event-category').value; var dateField = document.getElementById('event-date'); var description = document.getElementById('event-description').value.trim(); var inferredDate = explicitDateFromText(description, new Date()); if (dateField.dataset.userChanged !== 'true' && inferredDate) { dateField.value = inferredDate.date; dateField.dataset.textEvidence = inferredDate.evidence; } var date = dateField.value || localDateKey(new Date()); var dateSource = dateField.dataset.userChanged === 'true' ? 'manual' : dateField.dataset.textEvidence ? 'text' : 'default-today'; var docs = Array.from(document.getElementById('document-input').files || []); var photos = Array.from(document.getElementById('photo-input').files || []);
-  if (!description && !docs.length && !photos.length) { showToast('请至少添加一份文件、一张照片或一段文字描述'); document.getElementById('event-description').focus(); return; }
-  document.getElementById('form-content').style.display = 'none'; document.getElementById('analysis-progress').classList.add('show');
-  var progress = Array.from(document.querySelectorAll('.progress-step')); progress.forEach(function (step) { step.className = 'progress-step'; });
-  var current = 0;
-  function advance() { if (current > 0) { progress[current - 1].classList.remove('running'); progress[current - 1].classList.add('done'); progress[current - 1].querySelector('.step-status').textContent = '✓'; } if (current < progress.length) { progress[current].classList.add('running'); current += 1; setTimeout(advance, 670); } else { finish(); } }
-  async function finish() { var lastStep = progress[progress.length - 1]; lastStep.classList.remove('done'); lastStep.classList.add('running'); lastStep.querySelector('.step-status').textContent = '…'; try { var synthesis = await generateEventSynthesis({ title:title, category:category, date:date, dateSource:dateSource, description:description, documents:docs, photos:photos }); var storedDocs = await Promise.all(docs.map(storeMedia)); var storedPhotos = await Promise.all(photos.map(storeMedia)); var record = { id:'r-' + Date.now(), title:synthesis.title, category:synthesis.category, date:synthesis.date, description:description || '已上传资料，等待补充文字描述。', aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties, files:storedDocs, photos:storedPhotos, createdAt:new Date().toISOString(), needsDate:false }; var records = getRecords(); records.unshift(record); await saveRecords(records); lastStep.classList.remove('running'); lastStep.classList.add('done'); lastStep.querySelector('.step-status').textContent = '✓'; document.getElementById('success-note').textContent = dateSource === 'text' ? '已根据文字线索确定日期，并生成标题、分类与事实摘要。' : '标题、分类与事实摘要已经生成。'; document.getElementById('success-panel').classList.add('show'); document.getElementById('view-created').href = '/detail?id=' + encodeURIComponent(record.id); } catch (error) { lastStep.classList.remove('running'); document.getElementById('success-note').textContent = '记录创建失败：' + error.message; document.getElementById('success-panel').classList.add('show'); } }
-  advance();
+async function submitRecord() {
+  var formContent = document.getElementById('form-content');
+  var submitButton = formContent.querySelector('button[type="submit"]');
+  if (submitButton.disabled) return;
+  var title = document.getElementById('event-title').value.trim();
+  var category = document.getElementById('event-category').value;
+  var dateField = document.getElementById('event-date');
+  var descriptionField = document.getElementById('event-description');
+  var description = descriptionField.value.trim();
+  var today = new Date();
+  var inferredDate = dateField.dataset.userChanged === 'true' ? null : explicitDateFromText(description, today);
+  var dateSource = dateField.dataset.userChanged === 'true' && dateField.value ? 'manual' : inferredDate ? 'text' : 'default-today';
+  var date = dateSource === 'manual' ? dateField.value : inferredDate ? inferredDate.date : localDateKey(today);
+  var documents = Array.from(document.getElementById('document-input').files);
+  var photos = Array.from(document.getElementById('photo-input').files);
+  if (!description && !documents.length && !photos.length) {
+    showToast('请至少添加一份文件、一张照片或一段文字描述');
+    descriptionField.focus();
+    return;
+  }
+  var progress = document.getElementById('analysis-progress');
+  var steps = Array.from(progress.querySelectorAll('.progress-step'));
+  var errorNotice = document.getElementById('record-save-error');
+  var stored = [];
+  var saveStarted = false;
+  function showStep(index) {
+    steps.forEach(function (step, position) {
+      step.classList.toggle('running', position === index);
+      step.classList.toggle('done', position < index);
+      step.querySelector('.step-status').textContent = position < index ? '✓' : position === index ? '…' : String(position + 1);
+    });
+  }
+  try {
+    errorNotice.hidden = true;
+    validateUploads('files', documents, 0);
+    validateUploads('photos', photos, 0);
+    submitButton.disabled = true;
+    formContent.style.display = 'none';
+    progress.classList.add('show');
+    showStep(0);
+    var synthesis = await generateEventSynthesis({ title:title, category:category, date:date, dateSource:dateSource, description:description, documents:documents, photos:photos });
+    showStep(1);
+    for (var documentFile of documents) stored.push(await storeMedia(documentFile));
+    showStep(2);
+    for (var photo of photos) stored.push(await storeMedia(photo));
+    showStep(3);
+    var recordId = formContent.dataset.recordId || newArchiveId('r');
+    formContent.dataset.recordId = recordId;
+    var record = {
+      id:recordId, title:title || synthesis.title, category:category || synthesis.category,
+      date:date, description:description || '已上传资料，等待补充文字描述。',
+      aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties,
+      files:stored.slice(0, documents.length), photos:stored.slice(documents.length), createdAt:new Date().toISOString(), needsDate:false
+    };
+    saveStarted = true;
+    var shared = await saveRecords([record].concat(getRecords().filter(function (item) { return item.id !== recordId; })));
+    showStep(steps.length);
+    var message = dateSource === 'text' ? '已按描述中的日期保存，并生成事件摘要。' : '已保存事件，并生成摘要。';
+    if (!shared) message = '事件已保存到当前浏览器。';
+    if (stored.some(function (item) { return item.browserOnly; })) message += '附件原文件保存在当前浏览器。';
+    document.getElementById('success-note').textContent = message;
+    document.getElementById('success-panel').classList.add('show');
+    document.getElementById('view-created').href = '/detail?id=' + encodeURIComponent(record.id);
+  } catch (error) {
+    if (!saveStarted) await cleanUpMedia(stored);
+    submitButton.disabled = false;
+    progress.classList.remove('show');
+    formContent.style.display = '';
+    errorNotice.textContent = '记录创建失败：' + error.message;
+    errorNotice.hidden = false;
+    submitButton.focus();
+  }
 }
 
 function initLibrary() {
   var grid = document.getElementById('library-grid'); var search = document.getElementById('library-search'); var filterWrap = document.getElementById('category-filters'); var active = new Set();
-  var cats = allCategories(); filterWrap.innerHTML = '<button class="filter-chip active" data-filter="all">全部</button>' + cats.map(function (c) { return '<button class="filter-chip" data-filter="' + esc(c) + '">' + esc(c) + '</button>'; }).join('');
-  function render() { var query = search.value.trim().toLowerCase(); var records = getRecords().filter(function (r) { var text = [r.title,r.description,r.aiDescription,r.category].join(' ').toLowerCase(); var matchesQuery = !query || text.indexOf(query) >= 0; var matchesFilter = !active.size || active.has(r.category); return matchesQuery && matchesFilter; }); document.getElementById('library-count').textContent = records.length; document.getElementById('active-filter-note').textContent = active.size ? '已筛选 ' + Array.from(active).join('、') : ''; grid.innerHTML = records.length ? records.map(recordCard).join('') : '<div class="empty-state"><h3>还没有匹配的经历</h3><p>换个关键词或取消筛选，看看是否能找到它。</p><a class="btn btn-secondary" href="/record">记录一段新经历</a></div>'; }
-  filterWrap.addEventListener('click', function (e) { var button = e.target.closest('[data-filter]'); if (!button) return; var filter = button.dataset.filter; if (filter === 'all') { active.clear(); } else if (active.has(filter)) { active.delete(filter); } else { active.add(filter); } Array.from(filterWrap.children).forEach(function (b) { b.classList.toggle('active', b.dataset.filter === 'all' ? !active.size : active.has(b.dataset.filter)); }); render(); });
+  var cats = Array.from(new Set(allCategories().concat(getRecords().map(function (record) { return record.category; }).filter(Boolean))));
+  filterWrap.innerHTML = '<button class="filter-chip active" data-filter="" type="button">全部</button>' + cats.map(function (c) { return '<button class="filter-chip" data-filter="' + esc(c) + '" type="button">' + esc(c) + '</button>'; }).join('');
+  function render() {
+    var query = search.value.trim().toLowerCase();
+    var records = getRecords().filter(function (record) {
+      var text = [record.title, record.description, record.aiDescription, record.category].concat(record.keywords || []).join(' ').toLowerCase();
+      return (!query || text.includes(query)) && (!active.size || active.has(record.category));
+    });
+    document.getElementById('library-count').textContent = records.length;
+    document.getElementById('active-filter-note').textContent = active.size ? '已筛选 ' + Array.from(active).join('、') : '';
+    releaseMediaPreviews(grid);
+    grid.innerHTML = records.length ? records.map(recordCard).join('') : '<div class="empty-state"><h3>还没有匹配的经历</h3><p>换个关键词或取消筛选，看看是否能找到它。</p><a class="btn btn-secondary" href="/record">记录一段新经历</a></div>';
+    renderMediaPreviews(grid);
+  }
+  filterWrap.addEventListener('click', function (e) { var button = e.target.closest('[data-filter]'); if (!button) return; var filter = button.dataset.filter; if (!filter) { active.clear(); } else if (active.has(filter)) { active.delete(filter); } else { active.add(filter); } Array.from(filterWrap.children).forEach(function (b) { var selected = !b.dataset.filter ? !active.size : active.has(b.dataset.filter); b.classList.toggle('active', selected); b.setAttribute('aria-pressed', String(selected)); }); render(); });
   search.addEventListener('input', render); render();
 }
 
@@ -618,9 +877,11 @@ function initNotes() {
     return;
   }
   list.innerHTML = notes.map(function (note) {
-    var created = new Date(note.createdAt || note.date || Date.now());
-    var day = String(created.getMonth() + 1).padStart(2, '0') + '.' + String(created.getDate()).padStart(2, '0');
-    var detail = created.getFullYear() + '年 · ' + ['星期日','星期一','星期二','星期三','星期四','星期五','星期六'][created.getDay()] + ' · ' + created.toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', hour12:false });
+    var created = new Date(note.createdAt || '');
+    var date = parseDateKey(noteDate(note));
+    var day = date ? String(date.getMonth() + 1).padStart(2, '0') + '.' + String(date.getDate()).padStart(2, '0') : '待补充';
+    var detail = date ? date.getFullYear() + '年 · ' + ['星期日','星期一','星期二','星期三','星期四','星期五','星期六'][date.getDay()] : '';
+    if (Number.isFinite(created.getTime())) detail += ' · ' + created.toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', hour12:false });
     return '<article class="note-entry"><time datetime="' + esc(note.createdAt || note.date || '') + '"><strong>' + day + '</strong><span>' + detail + '</span></time><div class="note-entry-body">' + esc(note.content) + '</div></article>';
   }).join('');
 }
@@ -661,11 +922,18 @@ function initCalendar() {
     var dayNotes = notes.filter(function (note) { return noteDate(note) === selectedKey; }).sort(function (a, b) { return new Date(a.createdAt || a.date) - new Date(b.createdAt || b.date); });
     document.getElementById('agenda-date').textContent = fullDateLabel(selected);
     document.getElementById('agenda-count').textContent = dayRecords.length + ' 个事件';
-    document.getElementById('agenda-events').innerHTML = dayRecords.length ? dayRecords.map(function (record) {
-      var firstPhoto = record.photos && record.photos[0]; var cover = typeof firstPhoto === 'string' ? '<div class="agenda-event-cover" style="background-image:url(\'' + esc(firstPhoto) + '\')"></div>' : '';
+    var agendaEvents = document.getElementById('agenda-events');
+    releaseMediaPreviews(agendaEvents);
+    agendaEvents.innerHTML = dayRecords.length ? dayRecords.map(function (record) {
+      var firstPhoto = record.photos && record.photos[0]; var cover = firstPhoto ? '<div class="agenda-event-cover"' + photoPreviewAttributes(firstPhoto) + '></div>' : '';
       return '<a class="agenda-event" href="/detail?id=' + encodeURIComponent(record.id) + '"><span class="agenda-event-dot ' + calendarTone(record.category) + '"></span><div class="agenda-event-copy"><div class="agenda-event-meta"><span>当天</span><span class="tag ' + categoryClass(record.category) + '">' + esc(record.category || '待分类') + '</span></div><h4>' + esc(record.title || '未命名经历') + '</h4><p>' + esc(record.aiDescription || record.description || '这段经历还没有描述。') + '</p><small>查看详情 <span aria-hidden="true">→</span></small></div>' + cover + '</a>';
     }).join('') : '<p class="agenda-empty">当日无记录事件</p>';
-    document.getElementById('agenda-notes').innerHTML = dayNotes.length ? dayNotes.map(function (note) { var created = new Date(note.createdAt || note.date); return '<article class="agenda-note"><time>' + created.toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', hour12:false }) + '</time><p>' + esc(note.content) + '</p></article>'; }).join('') : '<p class="agenda-empty">当日无随手记</p>';
+    renderMediaPreviews(agendaEvents);
+    document.getElementById('agenda-notes').innerHTML = dayNotes.length ? dayNotes.map(function (note) {
+      var created = new Date(note.createdAt || '');
+      var time = Number.isFinite(created.getTime()) ? '<time>' + created.toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', hour12:false }) + '</time>' : '';
+      return '<article class="agenda-note">' + time + '<p>' + esc(note.content) + '</p></article>';
+    }).join('') : '<p class="agenda-empty">当日无随手记</p>';
     history.replaceState(null, '', '/calendar?date=' + selectedKey);
   }
   function render() { renderMonth(); renderAgenda(); }
@@ -676,17 +944,19 @@ function initCalendar() {
   render();
 }
 
-function getChatMessages() { try { var m = JSON.parse(sessionStorage.getItem(CHAT_KEY)); if (Array.isArray(m)) return m; } catch (e) {} return []; }
+function getChatMessages() { try { var m = JSON.parse(sessionStorage.getItem(CHAT_KEY)); if (Array.isArray(m)) return m.filter(function (message) { return message && !message.typing; }); } catch (e) {} return []; }
 function saveChatMessages(messages) { sessionStorage.setItem(CHAT_KEY, JSON.stringify(messages)); }
 function lastChatContext(messages) { for (var i = messages.length - 1; i >= 0; i -= 1) if (messages[i].context) return messages[i].context; return { mode:'chat' }; }
 var chatReferenceIds = [];
 function isGreeting(query) { return /^(你好|嗨|hello|hi|早上好|晚上好|在吗|哈喽)[！!。．,.，\s]*$/i.test(query.trim()); }
 function wantsArchive(query) { return /找|推荐|筛选|匹配|回顾|经历库|活动记录|哪条|哪些经历|文书|简历|面试|改写|总结我的/.test(query); }
-function hasTheme(query) { return /领导|团队|协作|冲突|研究|探索|坚持|突破|创造力|沟通|责任|压力|成长|独立|解决问题|组织/.test(query); }
 function detectScenario(query) { if (/简历|bullet|resume/i.test(query)) return '简历'; if (/面试/.test(query)) return '面试'; if (/申请|文书|essay|个人陈述/i.test(query)) return '申请文书'; if (/入团|入党/.test(query)) return '入团入党材料'; return ''; }
 function topicText(query) { var words = query.match(/领导力|团队协作|团队合作|解决冲突|研究能力|探索精神|突破舒适区|沟通能力|责任感|抗压|创造力|独立性/); return words ? words[0] : ''; }
 function wantsNewRecord(query) {
   var source = String(query || '').trim();
+  if (documentFormatFromQuery(source) && /导出|整理成|生成|文档|下载/.test(source)) return false;
+  if (/(?:查找|找找|找一下|找|检索|回顾|导出|总结|推荐|筛选|搜).{0,30}(?:记录|经历|活动)/.test(source) &&
+      !/(?:新建|创建|新增|录入|保存到|记录下来)/.test(source)) return false;
   return /(?:新建|创建|新增|添加|录入)(?:一条|一个|这段|这次)?(?:新的?)?(?:事件|经历|活动|记录)/.test(source)
     || /(?:想|希望|打算|要|请|麻烦|帮我|能不能|可以).{0,20}(?:把|将)?(?:它|他|这件事|这次活动|这段经历|这个活动)?(?:记录|记下|存下)(?:下来|一下|进经历库|到经历库)?/.test(source)
     || /(?:把|将).{1,80}(?:记录|记下|存下)(?:来|进经历库|到经历库)/.test(source)
@@ -766,8 +1036,10 @@ function recordConversationStep(query, messages) {
 async function createRecordFromChat(draft) {
   var date = draft.date || localDateKey(new Date()); var dateSource = draft.date ? 'text' : 'default-today';
   var synthesis = await generateEventSynthesis({ title:draft.title, category:draft.category, date:date, dateSource:dateSource, description:draft.description, documents:[], photos:[] });
-  var record = { id:'chat-' + Date.now(), title:synthesis.title, category:synthesis.category, date:date, description:draft.description, aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties, files:[], photos:[], createdAt:new Date().toISOString(), needsDate:false, createdVia:'chat' };
-  var records = getRecords(); records.unshift(record); await saveRecords(records); return record;
+  var record = { id:draft.id, title:synthesis.title, category:synthesis.category, date:date, description:draft.description, aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties, files:[], photos:[], createdAt:new Date().toISOString(), needsDate:false, createdVia:'chat' };
+  var records = getRecords().filter(function (item) { return item.id !== record.id; });
+  records.unshift(record);
+  return { record:record, shared:await saveRecords(records) };
 }
 function artifactFromRecords(format, query, recordIds, reply) {
   var records = recordIds.map(function (id) { return getRecords().find(function (record) { return record.id === id; }); }).filter(Boolean);
@@ -777,17 +1049,50 @@ function artifactFromRecords(format, query, recordIds, reply) {
   return { format:format, title:title, content:content };
 }
 function localArchiveMatches(query, context) {
-  var records = getRecords(); var combined = [query, context.scenario || '', context.theme || ''].join(' ').toLowerCase(); var categoryHints = [];
+  var records = getRecords();
+  var combined = [query, context.theme || ''].join(' ').toLowerCase();
+  var keywords = Array.from(combined.matchAll(/[“「"]([^”」"]+)[”」"]/g), function (match) { return match[1]; });
+  if (!keywords.length) {
+    var subject = query.toLowerCase().replace(/^(?:(?:请|能不能|可以|帮我|我想|把|将|给我|再|接着|继续|查找|找一找|找一下|找出来|找出|找找|找|检索|回顾|推荐|筛选|匹配|总结|整理|导出|生成|改写)\s*)+/, '');
+    subject = subject.replace(/(?:相关的?|有关的?|的活动记录|的经历|活动记录|记录|经历|适合|导出为|生成|整理成|成|word|docx|pdf|文件|文档|吧|一下|[，。？！\s])+$/gi, '');
+    keywords = [subject.trim(), context.theme].filter(Boolean);
+  }
+  var categoryHints = [];
   if (/领导|团队|协作|冲突|沟通|责任/.test(combined)) categoryHints = ['领导力活动','研究和探究'];
   else if (/研究|探索/.test(combined)) categoryHints = ['研究和探究','探索类活动'];
   else if (/艺术|创造/.test(combined)) categoryHints = ['艺术活动'];
-  var matches = records.filter(function (record) { var text = [record.title,record.category,record.description,record.aiDescription,(record.keywords || []).join(' ')].join(' ').toLowerCase(); return (categoryHints.length && categoryHints.indexOf(record.category) >= 0) || text.indexOf(combined.trim()) >= 0; });
-  if (!matches.length) matches = records.slice(0, Math.min(3, records.length));
+  var matches = records.filter(function (record) {
+    var text = [record.title, record.category, record.description, record.aiDescription].concat(record.keywords || []).join(' ').toLowerCase();
+    return categoryHints.includes(record.category) || keywords.some(function (keyword) { return text.includes(keyword); });
+  });
+  if (!keywords.length && !categoryHints.length) matches = records;
   return matches.slice(0,3);
 }
 function makeLocalReply(query, messages, selectedRecordIds) {
   var q = query.trim(); var lower = q.toLowerCase(); var context = lastChatContext(messages); var scenario = context.scenario || detectScenario(q); var theme = context.theme || topicText(q); var switchesToChat = /我想聊|先聊|另外|其实|焦虑|迷茫|今天|最近|谢谢|再见/.test(q) && !wantsArchive(q); var archiveIntent = wantsArchive(q) || (context.mode === 'retrieval' && !switchesToChat); var format = documentFormatFromQuery(q);
-  if (format) { var sourceIds = (selectedRecordIds || []).slice(); if (!sourceIds.length) sourceIds = localArchiveMatches(q, context).map(function (record) { return record.id; }); var reply = '已经按你的要求整理好' + (format === 'word' ? ' Word 文档' : ' PDF 文件') + '，可以在下方直接下载。'; return { text:reply, recs:sourceIds, artifact:artifactFromRecords(format, q, sourceIds, reply), context:{ mode:'document' } }; }
+  if (format) {
+    var lastReply = messages.slice().reverse().find(function (message) { return message.role === 'assistant'; });
+    var named = /[“「"]/.test(q) ? localArchiveMatches(q, {}) : [];
+    var sourceIds = selectedRecordIds.length ? selectedRecordIds : named.length ? named.map(function (record) { return record.id; }) : (lastReply?.recs || []).filter(function (id) { return getRecords().some(function (record) { return record.id === id; }); });
+    if (!sourceIds.length && named.length === 0 && /[“「"]/.test(q)) {
+      return { text:'没有找到所引用的经历。请检查活动名称，或先从经历库中选择一条。', context:{ mode:'retrieval' } };
+    }
+    var artifact = sourceIds.length ? artifactFromRecords(format, q, sourceIds, '') : {
+      format:format,
+      title:'MyArchive 对话整理',
+      content:messages.slice(0, -1).map(function (message) { return (message.role === 'user' ? '我' : '助手') + '\n' + message.text; }).join('\n\n')
+    };
+    if (!artifact.content) return { text:'可以先检索或引用一条经历，也可以先聊聊要整理的内容。', context:{ mode:'chat' } };
+    return { text:'文档已整理好，可以在下方下载。', recs:sourceIds, artifact:artifact, context:{ mode:'document' } };
+  }
+  if (selectedRecordIds.length) {
+    var references = getRecords().filter(function (record) { return selectedRecordIds.includes(record.id); });
+    if (references.length) return {
+      text:references.map(function (record) { return '《' + record.title + '》\n' + (record.aiDescription || record.description || '这条经历暂时没有文字描述。'); }).join('\n\n'),
+      recs:references.map(function (record) { return record.id; }),
+      context:{ mode:'retrieval', stage:'done', scenario:scenario, theme:theme }
+    };
+  }
   if (isGreeting(q)) return { text:'你好！今天过得怎么样？我们可以聊学校、活动、最近的困惑，或者一起慢慢整理一段经历。你不用一开始就把需求说完整。', context:{ mode:'chat' } };
   if (/你能做什么|怎么用|你是谁|可以聊什么/.test(lower)) return { text:'我可以陪你进行普通对话，也可以在你准备文书、简历、面试或材料时，从经历库里找记录、阅读详情并帮你改写。你可以先告诉我发生了什么，我会通过几轮对话慢慢理解你想要的结果。', context:{ mode:'chat' } };
   if (/谢谢|感谢|再见|拜拜/.test(lower)) return { text:'不客气。你想到新的细节时，随时可以回来接着聊。', context:{ mode:'chat' } };
@@ -797,26 +1102,46 @@ function makeLocalReply(query, messages, selectedRecordIds) {
   }
   if (/焦虑|迷茫|难过|压力|累|烦/.test(lower) && !archiveIntent) return { text:'听起来你最近有点辛苦。你愿意先说说，最让你卡住的是学业、活动安排，还是对下一步方向的不确定？', context:{ mode:'chat', support:true } };
   if (archiveIntent) {
-    if (!scenario && !theme && /找|推荐|筛选|经历库|哪些/.test(q)) return { text:'可以。你想把这些经历用在什么场景？比如申请文书、简历、面试，或者只是想回顾自己这一阶段的变化？', context:{ mode:'retrieval', stage:'scenario' } };
-    if (scenario && !theme && context.stage !== 'done') return { text:'明白了，是' + scenario + '。你更想突出哪一面？例如团队协作、领导力、解决冲突、研究能力，或者某个具体的成长变化？', context:{ mode:'retrieval', stage:'theme', scenario:scenario } };
-    var matches = localArchiveMatches(q, { scenario:scenario, theme:theme }); var framing = scenario ? '为' + scenario + '准备' : '回顾自己的经历'; var focus = theme ? '，重点看“' + theme + '”' : '';
-    return { text:'明白了，你是在' + framing + focus + '。我先找到 ' + matches.length + ' 条比较贴近的记录。你可以先点开看看，之后告诉我哪一条最像你想讲的故事，我再继续帮你改写或追问细节。', recs:matches.map(function (r) { return r.id; }), context:{ mode:'retrieval', stage:'done', scenario:scenario, theme:theme } };
+    if (scenario && !theme && context.stage !== 'done' && !/[“「"]/.test(q)) return { text:'明白了，是' + scenario + '。你更想突出哪一面？例如团队协作、领导力、解决冲突、研究能力，或者某个具体的成长变化？', context:{ mode:'retrieval', stage:'theme', scenario:scenario } };
+    var matches = localArchiveMatches(q, { theme:theme });
+    var matchReply = matches.length ? '找到了 ' + matches.length + ' 条经历。你可以查看详情，或者引用其中一条继续追问。' : '没有找到匹配的经历。可以试试活动名称、分类或其他关键词。';
+    return { text:matchReply, recs:matches.map(function (r) { return r.id; }), context:{ mode:'retrieval', stage:'done', scenario:scenario, theme:theme } };
   }
   return { text:'我听到了。你可以继续把事情说下去，不需要马上整理成“正确的问题”。如果你愿意，我也可以帮你把刚才的想法拆成：发生了什么、你做了什么、你现在真正想得到什么。', context:{ mode:'chat' } };
 }
-async function getChatReply(query, messages, selectedRecordIds) {
+async function getChatReply(query, messages, selectedRecordIds, signal) {
   var creation = recordConversationStep(query, messages);
   if (creation) {
     if (!creation.shouldCreate) return creation;
-    var created = await createRecordFromChat(creation.draft);
-    return { text:'已经把“' + created.title + '”创建为事件记录并放进经历库。活动日期为 ' + dateLabel(created.date) + '；之后仍可以在详情页继续补充或修改。', recs:[created.id], context:{ mode:'chat', createdRecordId:created.id } };
+    creation.draft.id = creation.draft.id || 'chat-' + crypto.randomUUID();
+    try {
+      var result = await createRecordFromChat(creation.draft);
+      var created = result.record;
+      var destination = result.shared ? '经历库' : '当前浏览器';
+      return { text:'已将“' + created.title + '”保存到' + destination + '。活动日期为 ' + dateLabel(created.date) + '。', recs:[created.id], context:{ mode:'chat', createdRecordId:created.id } };
+    } catch (error) {
+      return { text:'这次写入失败，草稿已保留。回复“保存吧”可以重试。', context:{ mode:'create-record', draft:creation.draft } };
+    }
   }
   var aiKeys = getAiKeys(); var referenceIds = selectedRecordIds || [];
   if (aiKeys.deepseek) {
     try {
       var promptMessages = messages.filter(function (m) { return !m.typing; }).map(function (m) { var names = (m.refs || []).map(function (id) { var record = getRecords().find(function (item) { return item.id === id; }); return record && record.title; }).filter(Boolean); return { role:m.role, content:(names.length ? '【本轮引用事件：' + names.join('、') + '】\n' : '') + m.text }; });
-      var raw = await chatWithDeepSeek(aiKeys.deepseek, promptMessages, getRecords(), getNotes(), referenceIds); var parsed = parseModelJson(raw); var validIds = Array.isArray(parsed.recordIds) ? parsed.recordIds.filter(function (id) { return getRecords().some(function (r) { return r.id === id; }); }) : []; var shownIds = validIds.length ? validIds : referenceIds; var previousContext = lastChatContext(messages); var artifact = parsed.document && /^(word|pdf)$/.test(parsed.document.format || '') && parsed.document.content ? { format:parsed.document.format, title:String(parsed.document.title || 'MyArchive 对话整理'), content:String(parsed.document.content) } : null; var requestedFormat = documentFormatFromQuery(query); if (requestedFormat && !artifact) artifact = artifactFromRecords(requestedFormat, query, shownIds, parsed.reply || ''); return { text:parsed.reply || '我还在理解你的意思，可以再多告诉我一点吗？', recs:shownIds, artifact:artifact, context:{ mode:parsed.intent === 'retrieve' ? 'retrieval' : parsed.intent === 'document' ? 'document' : 'chat', stage:shownIds.length ? 'done' : 'conversation', scenario:previousContext.scenario, theme:previousContext.theme } };
-    } catch (error) { showToast('AI 暂时不可用，已切换为本地对话模式'); }
+      var raw = await chatWithDeepSeek(aiKeys.deepseek, promptMessages, getRecords(), getNotes(), referenceIds, signal);
+      var parsed = parseModelJson(raw);
+      if (typeof parsed?.reply !== 'string' || !parsed.reply.trim()) throw new Error('模型没有返回对话内容');
+      var validIds = Array.isArray(parsed.recordIds) ? parsed.recordIds.filter(function (id) { return getRecords().some(function (r) { return r.id === id; }); }) : [];
+      var shownIds = Array.from(new Set(referenceIds.concat(validIds)));
+      var previousContext = lastChatContext(messages);
+      var requestedFormat = documentFormatFromQuery(query);
+      var artifact = requestedFormat && typeof parsed.document?.content === 'string' && parsed.document.content.trim()
+        ? { format:requestedFormat, title:String(parsed.document.title || 'MyArchive 对话整理'), content:parsed.document.content }
+        : requestedFormat ? artifactFromRecords(requestedFormat, query, shownIds, parsed.reply) : null;
+      return { text:parsed.reply, recs:shownIds, artifact:artifact, context:{ mode:parsed.intent === 'retrieve' ? 'retrieval' : parsed.intent === 'document' ? 'document' : 'chat', stage:shownIds.length ? 'done' : 'conversation', scenario:previousContext.scenario, theme:previousContext.theme } };
+    } catch (error) {
+      if (signal.aborted) throw error;
+      showToast(error.message + '。当前使用本地对话');
+    }
   }
   return makeLocalReply(query, messages, referenceIds);
 }
@@ -829,39 +1154,107 @@ async function exportWordArtifact(artifact) {
   downloadBlob(await docx.Packer.toBlob(documentFile), safeDownloadName(artifact.title) + '.docx');
 }
 async function exportPdfArtifact(artifact) {
-  var libraries = await Promise.all([import('html2canvas'), import('jspdf')]); var html2canvas = libraries[0].default || libraries[0]; var JsPdf = libraries[1].jsPDF; var sheet = document.createElement('article'); sheet.className = 'pdf-export-sheet'; var title = document.createElement('h1'); title.textContent = artifact.title; var body = document.createElement('div'); body.textContent = artifact.content; sheet.append(title, body); document.body.appendChild(sheet);
-  try { if (document.fonts && document.fonts.ready) await document.fonts.ready; var canvas = await html2canvas(sheet, { scale:2, useCORS:true, backgroundColor:'#ffffff', logging:false }); var pdf = new JsPdf({ unit:'mm', format:'a4', orientation:'portrait', compress:true }); var pageWidth = pdf.internal.pageSize.getWidth(); var pageHeight = pdf.internal.pageSize.getHeight(); var margin = 10; var imageWidth = pageWidth - margin * 2; var imageHeight = canvas.height * imageWidth / canvas.width; var image = canvas.toDataURL('image/jpeg', .96); var position = margin; pdf.addImage(image, 'JPEG', margin, position, imageWidth, imageHeight, undefined, 'FAST'); var remaining = imageHeight - (pageHeight - margin * 2); while (remaining > 0) { pdf.addPage(); position = margin - (imageHeight - remaining); pdf.addImage(image, 'JPEG', margin, position, imageWidth, imageHeight, undefined, 'FAST'); remaining -= pageHeight - margin * 2; } pdf.save(safeDownloadName(artifact.title) + '.pdf'); } finally { sheet.remove(); }
+  var [rasterizer, { jsPDF }] = await Promise.all([import('html2canvas'), import('jspdf')]);
+  var sheet = document.createElement('article');
+  sheet.className = 'pdf-export-sheet';
+  var title = document.createElement('h1');
+  var body = document.createElement('div');
+  title.textContent = artifact.title;
+  var lines = String(artifact.content || '').split('\n');
+  if (lines[0] === artifact.title) lines.shift();
+  body.textContent = lines.join('\n').trim();
+  sheet.append(title, body);
+  document.body.appendChild(sheet);
+  try {
+    if (document.fonts) await document.fonts.ready;
+    var scale = 2;
+    var canvas = await rasterizer.default(sheet, { scale:scale, backgroundColor:'#ffffff', logging:false });
+    var pdf = new jsPDF({ unit:'mm', format:'a4', orientation:'portrait', compress:true });
+    var margin = 10;
+    var imageWidth = pdf.internal.pageSize.getWidth() - margin * 2;
+    var pageHeightPixels = Math.floor((pdf.internal.pageSize.getHeight() - margin * 2) * canvas.width / imageWidth);
+    var bodyTop = Math.ceil((body.getBoundingClientRect().top - sheet.getBoundingClientRect().top) * scale);
+    var lineHeight = parseFloat(getComputedStyle(body).lineHeight) * scale;
+    var page = document.createElement('canvas');
+    page.width = canvas.width;
+    for (var start = 0; start < canvas.height;) {
+      var end = Math.min(start + pageHeightPixels, canvas.height);
+      if (end < canvas.height && end > bodyTop) {
+        end = Math.floor(bodyTop + Math.floor((end - bodyTop) / lineHeight) * lineHeight);
+      }
+      var height = end - start;
+      page.height = height;
+      page.getContext('2d').drawImage(canvas, 0, start, canvas.width, height, 0, 0, page.width, height);
+      if (start) pdf.addPage();
+      pdf.addImage(page.toDataURL('image/jpeg', 0.96), 'JPEG', margin, margin, imageWidth, height * imageWidth / canvas.width, undefined, 'FAST');
+      start = end;
+    }
+    pdf.save(safeDownloadName(artifact.title) + '.pdf');
+  } finally { sheet.remove(); }
 }
 async function exportChatArtifact(artifact) { if (!artifact) return; showToast('正在生成' + (artifact.format === 'word' ? ' Word 文档…' : ' PDF 文件…')); try { if (artifact.format === 'word') await exportWordArtifact(artifact); else await exportPdfArtifact(artifact); showToast('文件已生成并开始下载'); } catch (error) { showToast('文件生成失败：' + error.message); } }
 function renderChatReferences() {
   var root = document.getElementById('chat-references'); if (!root) return; chatReferenceIds = chatReferenceIds.filter(function (id, index, list) { return list.indexOf(id) === index && getRecords().some(function (record) { return record.id === id; }); }); root.hidden = !chatReferenceIds.length;
   root.innerHTML = chatReferenceIds.map(function (id) { var record = getRecords().find(function (item) { return item.id === id; }); return '<span class="chat-reference-chip"><i data-lucide="message-square-more"></i><span>' + esc(record.title) + '</span><button type="button" data-remove-reference="' + esc(id) + '" title="移除引用" aria-label="移除 ' + esc(record.title) + '"><i data-lucide="x"></i></button></span>'; }).join('');
 }
-function renderChat() {
+function renderChat(typing) {
   var box = document.getElementById('messages'); var messages = getChatMessages(); var workspace = document.getElementById('chat-workspace'); var active = messages.length > 0;
+  if (typing) messages.push({ role:'assistant', typing:true });
+  var recordsById = new Map(getRecords().map(function (record) { return [record.id, record]; }));
+  releaseMediaPreviews(box);
   workspace.classList.toggle('is-active', active); document.getElementById('clear-chat').hidden = !active;
   document.getElementById('chat-input').placeholder = active ? '输入消息…' : '和我聊聊，或告诉我你想找什么';
   box.innerHTML = messages.map(function (message, messageIndex) {
     var bubbleContent = message.typing ? '<span class="typing-dots"><i></i><i></i><i></i></span>' : esc(message.text);
-    var referenceLabels = message.refs && message.refs.length ? '<div class="sent-references">' + message.refs.map(function (id) { var record = getRecords().find(function (item) { return item.id === id; }); return record ? '<span><i data-lucide="message-square-more"></i>' + esc(record.title) + '</span>' : ''; }).join('') + '</div>' : '';
-    var cards = message.recs && message.recs.length ? '<div class="recommendations">' + message.recs.map(function (id) { var record = getRecords().find(function (item) { return item.id === id; }); var firstPhoto = record && record.photos && record.photos[0]; var cover = typeof firstPhoto === 'string' ? firstPhoto : 'https://images.unsplash.com/photo-1517245386807-bb43f82c33c4?auto=format&fit=crop&w=500&q=80'; var href = '/detail?id=' + encodeURIComponent(record && record.id); return record ? '<article class="rec-card"><a class="rec-card-main" href="' + href + '"><div class="rec-thumb" style="background-image:url(\'' + esc(cover) + '\')"></div><div class="rec-copy"><h4>' + esc(record.title) + '</h4><p>' + esc(record.category) + ' · ' + dateLabel(record.date) + '</p></div></a><button class="rec-follow" type="button" data-follow-record="' + esc(record.id) + '"><i data-lucide="message-square-more"></i><span>追问 AI</span></button><a class="rec-arrow" href="' + href + '" title="查看详情" aria-label="查看 ' + esc(record.title) + ' 详情">↗</a></article>' : ''; }).join('') + '</div>' : '';
+    var referenceLabels = message.refs && message.refs.length ? '<div class="sent-references">' + message.refs.map(function (id) { var record = recordsById.get(id); return record ? '<span><i data-lucide="message-square-more"></i>' + esc(record.title) + '</span>' : ''; }).join('') + '</div>' : '';
+    var recommended = (message.recs || []).map(function (id) { return recordsById.get(id); }).filter(Boolean);
+    var cards = recommended.length ? '<div class="recommendations">' + recommended.map(function (record) {
+      var firstPhoto = record.photos?.[0];
+      var href = '/detail?id=' + encodeURIComponent(record.id);
+      return '<article class="rec-card"><a class="rec-card-main" href="' + href + '"><div class="rec-thumb"' + photoPreviewAttributes(firstPhoto) + '></div><div class="rec-copy"><h4>' + esc(record.title) + '</h4><p>' + esc(record.category) + ' · ' + dateLabel(record.date) + '</p></div></a><button class="rec-follow" type="button" data-follow-record="' + esc(record.id) + '"><i data-lucide="message-square-more"></i><span>追问 AI</span></button><a class="rec-arrow" href="' + href + '" title="查看详情" aria-label="查看 ' + esc(record.title) + ' 详情">↗</a></article>';
+    }).join('') + '</div>' : '';
     var artifact = message.artifact ? '<button class="chat-artifact" type="button" data-artifact-message="' + messageIndex + '"><span class="artifact-icon"><i data-lucide="file-text"></i></span><span><strong>' + esc(message.artifact.title) + '</strong><small>' + (message.artifact.format === 'word' ? 'Word 文档 · .docx' : 'PDF 文件 · .pdf') + '</small></span><i class="artifact-download" data-lucide="download"></i></button>' : '';
     var timestamp = message.createdAt ? new Date(message.createdAt).toLocaleTimeString('zh-CN', { hour:'2-digit', minute:'2-digit', hour12:false }) : '';
     var avatar = message.role === 'assistant' ? '<div class="message-avatar" aria-label="AI 助手"><span class="brand-mark"></span></div>' : '';
     return '<div class="message ' + (message.role === 'user' ? 'user' : '') + '">' + avatar + '<div class="message-stack">' + referenceLabels + '<div class="message-bubble">' + bubbleContent + '</div>' + cards + artifact + (message.typing ? '' : '<time class="message-time">' + timestamp + '</time>') + '</div></div>';
   }).join('');
-  renderChatReferences(); renderIcons();
+  renderChatReferences(); renderMediaPreviews(box); renderIcons();
   box.scrollTop = box.scrollHeight;
 }
 function initChat() {
   var form = document.getElementById('chat-form'); var input = document.getElementById('chat-input'); var sendButton = form.querySelector('.send-btn'); var messagesBox = document.getElementById('messages'); var referencesBox = document.getElementById('chat-references');
+  var pendingReply;
   function resizeInput() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 116) + 'px'; input.style.overflowY = input.scrollHeight > 116 ? 'auto' : 'hidden'; }
   setupNoteVoice(document.getElementById('chat-voice'), document.getElementById('chat-voice-status'), input);
   async function send() {
-    var q = input.value.trim(); if (!q || sendButton.disabled) return; var now = new Date().toISOString(); var messages = getChatMessages(); var selectedIds = chatReferenceIds.slice();
-    messages.push({ role:'user', text:q, refs:selectedIds, createdAt:now }); messages.push({ role:'assistant', typing:true, createdAt:now }); saveChatMessages(messages); input.value = ''; chatReferenceIds = []; resizeInput(); sendButton.disabled = true; renderChat();
-    var answer = await getChatReply(q, messages.slice(0, -1), selectedIds); await new Promise(function (resolve) { setTimeout(resolve, 350); });
-    var finalMessages = getChatMessages().filter(function (message) { return !message.typing; }); finalMessages.push({ role:'assistant', text:answer.text, recs:answer.recs, artifact:answer.artifact, context:answer.context, createdAt:new Date().toISOString() }); saveChatMessages(finalMessages); sendButton.disabled = false; renderChat(); input.focus();
+    var q = input.value.trim();
+    if (!q || pendingReply) return;
+    var controller = new AbortController();
+    var messages = getChatMessages();
+    var selectedIds = chatReferenceIds.slice();
+    messages.push({ role:'user', text:q, refs:selectedIds, createdAt:new Date().toISOString() });
+    try {
+      saveChatMessages(messages);
+      pendingReply = controller;
+      input.value = '';
+      chatReferenceIds = [];
+      resizeInput();
+      sendButton.disabled = true;
+      renderChat(true);
+      var answer = await getChatReply(q, messages, selectedIds, controller.signal);
+      if (pendingReply !== controller) return;
+      messages.push({ role:'assistant', text:answer.text, recs:answer.recs, artifact:answer.artifact, context:answer.context, createdAt:new Date().toISOString() });
+      saveChatMessages(messages);
+    } catch (error) {
+      if (!controller.signal.aborted) showToast('发送未完成：' + error.message);
+    } finally {
+      if (pendingReply === controller) {
+        pendingReply = null;
+        sendButton.disabled = false;
+        renderChat();
+        input.focus();
+      }
+    }
   }
   form.addEventListener('submit', function (event) { event.preventDefault(); send(); });
   input.addEventListener('input', resizeInput);
@@ -871,16 +1264,42 @@ function initChat() {
     var follow = event.target.closest('[data-follow-record]'); if (follow) { if (chatReferenceIds.indexOf(follow.dataset.followRecord) < 0) chatReferenceIds.push(follow.dataset.followRecord); renderChatReferences(); renderIcons(); input.focus(); return; }
     var artifactButton = event.target.closest('[data-artifact-message]'); if (artifactButton) { var message = getChatMessages()[Number(artifactButton.dataset.artifactMessage)]; exportChatArtifact(message && message.artifact); }
   });
-  document.getElementById('clear-chat').addEventListener('click', function () { sessionStorage.removeItem(CHAT_KEY); chatReferenceIds = []; input.value = ''; resizeInput(); renderChat(); input.focus(); });
+  document.getElementById('clear-chat').addEventListener('click', function () {
+    pendingReply?.abort();
+    pendingReply = null;
+    sendButton.disabled = false;
+    sessionStorage.removeItem(CHAT_KEY);
+    chatReferenceIds = [];
+    input.value = '';
+    resizeInput();
+    renderChat();
+    input.focus();
+  });
   renderChat(); resizeInput();
 }
 
 function initDetail() {
-  var id = new URLSearchParams(location.search).get('id'); var record = getRecords().find(function (r) { return r.id === id; }) || getRecords()[0]; var main = document.getElementById('detail-main');
+  var id = new URLSearchParams(location.search).get('id');
+  var archiveRecords = getRecords();
+  var record = id === null ? archiveRecords[0] : archiveRecords.find(function (item) { return String(item.id) === id; });
+  var main = document.getElementById('detail-main');
   if (!record) { main.innerHTML = '<div class="empty-state"><h3>还没有这条记录</h3><p>它可能已被删除，或者链接已经失效。</p><a class="btn btn-secondary" href="/library">返回经历库</a></div>'; return; }
-  var photos = (record.photos || []).map(function (photo, index) { var isStored = typeof photo === 'object'; var style = isStored ? '' : ' style="background-image:url(\'' + esc(photo) + '\')"'; var mediaId = isStored ? ' data-media-id="' + esc(photo.id) + '"' : ''; return '<div class="media-tile"' + style + mediaId + '><button class="media-remove" type="button" data-remove-photo="' + index + '" title="删除照片">×</button><span class="media-caption">' + esc(isStored ? photo.name : '活动照片') + '</span></div>'; }).join('');
-  var files = (record.files || []).map(function (file, index) { var name = typeof file === 'object' ? file.name : file; return '<div class="media-tile file"><span class="file-mark">DOC</span><div><strong>' + esc(name) + '</strong><span>已保存到此事件</span></div><button class="media-remove" type="button" data-remove-file="' + index + '" title="删除文件">×</button></div>'; }).join('');
-  var categoryOptions = allCategories().map(function (category) { return '<option value="' + esc(category) + '" ' + (category === record.category ? 'selected' : '') + '>' + esc(category) + '</option>'; }).join('');
+  var photos = (record.photos || []).map(function (photo, index) {
+    if (!photo) return '';
+    var title = photo.name || '活动照片';
+    var download = photo.id ? '<button class="media-caption media-download" type="button" data-download-media="' + esc(photo.id) + '" title="下载照片">' + esc(title) + ' ↓</button>' : '<span class="media-caption">' + esc(title) + '</span>';
+    return '<div class="media-tile"' + photoPreviewAttributes(photo) + '>' + download + '<button class="media-remove" type="button" data-remove-photo="' + index + '" aria-label="删除照片">×</button></div>';
+  }).join('');
+  var files = (record.files || []).map(function (file, index) {
+    if (!file) return '';
+    var name = typeof file === 'string' ? file : file.name || '附件';
+    var fileLabel = '<strong>' + esc(name) + '</strong><span>' + (file.browserOnly ? '原文件保存在上传时的浏览器' : file.id ? '下载文件' : '仅记录文件名') + '</span>';
+    var download = file.id ? '<button class="media-file-download" type="button" data-download-media="' + esc(file.id) + '">' + fileLabel + '</button>' : '<div>' + fileLabel + '</div>';
+    return '<div class="media-tile file"><span class="file-mark" aria-hidden="true">' + (/\.pdf$/i.test(name) ? 'PDF' : 'DOC') + '</span>' + download + '<button class="media-remove" type="button" data-remove-file="' + index + '" aria-label="删除文件">×</button></div>';
+  }).join('');
+  var categoryOptions = Array.from(new Set(['', record.category || ''].concat(allCategories()))).map(function (category) {
+    return '<option value="' + esc(category) + '" ' + (category === (record.category || '') ? 'selected' : '') + '>' + esc(category || '待分类') + '</option>';
+  }).join('');
   function editButton(field, label) {
     return '<button class="detail-edit-button" type="button" data-edit-field="' + field + '" title="编辑' + label + '" aria-label="编辑' + label + '" aria-pressed="false"><i class="detail-edit-glyph" data-lucide="pen-line"></i><i class="detail-save-glyph" data-lucide="save"></i></button>';
   }
@@ -888,16 +1307,66 @@ function initDetail() {
     '<div class="detail-header"><div class="detail-header-copy"><div class="eyebrow">MEMORY DETAIL</div>',
     '<div class="detail-editable detail-title-editable" data-editable="title"><div class="detail-field-value" data-field-value><h1>' + esc(record.title) + '</h1></div><div class="detail-field-editor"><input class="detail-title-input" data-field-editor type="text" value="' + esc(record.title) + '" aria-label="事件标题" /></div>' + editButton('title', '事件标题') + '</div>',
     '<div class="record-meta detail-meta">',
-    '<div class="detail-editable detail-meta-item" data-editable="date"><span class="detail-field-value" data-field-value>◷ ' + dateLabel(record.date) + '</span><div class="detail-field-editor"><input class="detail-inline-input" data-field-editor type="date" value="' + esc(record.date || '') + '" aria-label="活动时间" /></div>' + editButton('date', '活动时间') + '</div>',
+    '<div class="detail-editable detail-meta-item" data-editable="date"><span class="detail-field-value" data-field-value>◷ ' + esc(dateLabel(record.date)) + '</span><div class="detail-field-editor"><input class="detail-inline-input" data-field-editor type="date" value="' + esc(record.date || '') + '" aria-label="活动时间" /></div>' + editButton('date', '活动时间') + '</div>',
     '<div class="detail-editable detail-meta-item" data-editable="category"><span class="detail-field-value tag ' + categoryClass(record.category) + '" data-field-value>' + esc(record.category || '待分类') + '</span><div class="detail-field-editor"><select class="detail-inline-input" data-field-editor aria-label="活动分类">' + categoryOptions + '</select></div>' + editButton('category', '活动分类') + '</div>',
     '</div></div><div class="detail-actions"><a class="btn btn-secondary" href="/library">← 返回经历库</a></div></div>',
-    '<div class="detail-layout"><section class="detail-section"><div class="section-head compact"><h2>AI 事件描述</h2><button class="btn btn-secondary btn-compact" id="regenerate-ai" type="button">↻ 重新生成</button></div><div class="ai-callout"><div class="ai-label">RETRIEVAL SUMMARY · DEEPSEEK V4 PRO</div>' + esc(record.aiDescription || '暂无 AI 描述') + '</div></section>',
+    '<div class="detail-layout"><section class="detail-section"><div class="section-head compact"><h2>事件摘要</h2><button class="btn btn-secondary btn-compact" id="regenerate-ai" type="button">↻ 重新生成</button></div><div class="ai-callout" id="event-summary">' + esc(record.aiDescription || '暂无事件摘要') + '</div></section>',
     '<section class="detail-section detail-editable detail-description-editable" data-editable="description"><div class="section-head compact"><h2>我的原始记录</h2>' + editButton('description', '原始记录') + '</div><div class="detail-copy detail-field-value" data-field-value>' + esc(record.description || '暂无文字描述') + '</div><div class="detail-field-editor"><textarea class="detail-description-input" data-field-editor aria-label="原始记录">' + esc(record.description || '') + '</textarea></div></section>',
     '<section class="detail-section"><div class="section-head compact"><h2>资料与照片</h2><div class="attachment-actions"><label class="btn btn-secondary btn-compact" for="detail-file-upload">↥ 文件</label><input class="file-input" id="detail-file-upload" type="file" multiple accept=".pdf,.doc,.docx" /><label class="btn btn-secondary btn-compact" for="detail-photo-upload">▧ 照片</label><input class="file-input" id="detail-photo-upload" type="file" multiple accept="image/*" /></div></div><div class="media-grid">' + (photos + files || '<div class="empty-state"><p>还没有上传资料</p></div>') + '</div></section></div>',
-    '<footer class="detail-footer"><div class="detail-status-summary"><span>创建于 <strong>' + new Date(record.createdAt || Date.now()).toLocaleDateString('zh-CN') + '</strong></span><span>附件 <strong>' + ((record.files || []).length + (record.photos || []).length) + ' 个</strong></span><span>时间 <strong>' + (record.date ? '已识别' : '需要补充') + '</strong></span></div><button type="button" class="btn btn-danger" id="delete-record">删除记录</button></footer>'
+    '<footer class="detail-footer"><div class="detail-status-summary"><span>创建于 <strong>' + new Date(record.createdAt || Date.now()).toLocaleDateString('zh-CN') + '</strong></span><span>附件 <strong>' + ((record.files || []).length + (record.photos || []).length) + ' 个</strong></span><span>时间 <strong id="detail-date-status">' + (record.date ? '已记录' : '需要补充') + '</strong></span></div><button type="button" class="btn btn-danger" id="delete-record">删除记录</button></footer>'
   ].join('');
-  main.querySelectorAll('[data-media-id]').forEach(async function (tile) { var url = await getMediaUrl(tile.dataset.mediaId); if (url) tile.style.backgroundImage = 'url("' + url + '")'; });
-  document.getElementById('regenerate-ai').addEventListener('click', async function (e) { var button = e.currentTarget; button.disabled = true; button.textContent = '正在生成…'; try { var sourcePhotos = []; for (var photoIndex = 0; photoIndex < (record.photos || []).length; photoIndex += 1) { var photo = record.photos[photoIndex]; if (photo && typeof photo === 'object') { var storedPhoto = await getStoredMedia(photo.id); if (storedPhoto && storedPhoto.blob) sourcePhotos.push(new File([storedPhoto.blob], storedPhoto.name, { type:storedPhoto.type || storedPhoto.blob.type })); } } var sourceDocuments = (record.files || []).map(function (file) { return { name:typeof file === 'object' ? file.name : file }; }); var synthesis = await generateEventSynthesis({ title:record.title, category:record.category, date:record.date, description:record.description, documents:sourceDocuments, photos:sourcePhotos }); var records = getRecords(); var recordIndex = records.findIndex(function (item) { return item.id === record.id; }); records[recordIndex] = Object.assign({}, records[recordIndex], { aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties }); await saveRecords(records); showToast('已重新生成事实型事件摘要'); setTimeout(function () { location.reload(); }, 500); } catch (error) { button.disabled = false; button.textContent = '↻ 重新生成'; showToast('重新生成失败：' + error.message); } });
+  renderMediaPreviews(main);
+  var writing = false;
+  function startWrite() {
+    if (writing) return false;
+    writing = true;
+    main.setAttribute('aria-busy', 'true');
+    return true;
+  }
+  function endWrite() {
+    writing = false;
+    main.removeAttribute('aria-busy');
+  }
+  async function saveDetail(changes) {
+    var records = getRecords();
+    var index = records.findIndex(function (item) { return item.id === record.id; });
+    if (index < 0) throw new Error('这条记录已不存在');
+    var nextRecord = Object.assign({}, records[index], changes);
+    records[index] = nextRecord;
+    var shared = await saveRecords(records);
+    record = nextRecord;
+    return shared;
+  }
+  document.getElementById('regenerate-ai').addEventListener('click', async function (event) {
+    if (!startWrite()) return;
+    var button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = '正在生成…';
+    try {
+      async function sourceFiles(attachments) {
+        var files = [];
+        for (var attachment of attachments || []) {
+          if (!attachment || !attachment.id) continue;
+          try {
+            var stored = await getStoredMedia(attachment.id);
+            if (stored && stored.blob) files.push(new File([stored.blob], stored.name, { type:stored.type || stored.blob.type }));
+          } catch (error) { console.warn('[MyArchive] Summary attachment unavailable:', error); }
+        }
+        return files;
+      }
+      var sourceDocuments = await sourceFiles(record.files);
+      var sourcePhotos = await sourceFiles(record.photos);
+      var synthesis = await generateEventSynthesis({ title:record.title, category:record.category, date:record.date, description:record.description, documents:sourceDocuments, photos:sourcePhotos });
+      var shared = await saveDetail({ aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties });
+      document.getElementById('event-summary').textContent = synthesis.aiDescription;
+      showToast(shared ? '已重新生成事件摘要' : '事件摘要已保存到当前浏览器');
+    } catch (error) { showToast('重新生成失败：' + error.message); }
+    finally {
+      button.disabled = false;
+      button.textContent = '↻ 重新生成';
+      endWrite();
+    }
+  });
   function setEditing(container, button, editing) {
     var label = { title:'事件标题', category:'活动分类', date:'活动时间', description:'原始记录' }[button.dataset.editField];
     container.classList.toggle('is-editing', editing); button.classList.toggle('is-saving', editing); button.setAttribute('aria-pressed', String(editing)); button.setAttribute('aria-label', (editing ? '保存' : '编辑') + label); button.title = (editing ? '保存' : '编辑') + label;
@@ -905,36 +1374,146 @@ function initDetail() {
   function updateFieldValue(field, value, container) {
     var display = container.querySelector('[data-field-value]');
     if (field === 'title') display.querySelector('h1').textContent = value;
-    if (field === 'date') display.textContent = '◷ ' + dateLabel(value);
+    if (field === 'date') {
+      display.textContent = '◷ ' + dateLabel(value);
+      document.getElementById('detail-date-status').textContent = value ? '已记录' : '需要补充';
+    }
     if (field === 'category') { display.textContent = value || '待分类'; display.className = 'detail-field-value tag ' + categoryClass(value); }
     if (field === 'description') display.textContent = value || '暂无文字描述';
   }
   main.addEventListener('click', async function (event) {
-    var button = event.target.closest('[data-edit-field]'); if (!button) return;
+    var button = event.target.closest('[data-edit-field]'); if (!button || writing) return;
     var field = button.dataset.editField; var container = button.closest('[data-editable]'); var editor = container.querySelector('[data-field-editor]');
     if (!container.classList.contains('is-editing')) { editor.value = record[field] || ''; setEditing(container, button, true); editor.focus(); if (field === 'title') editor.select(); return; }
     var value = editor.value.trim(); if (field === 'title' && !value) value = '未命名经历';
-    var records = getRecords(); var index = records.findIndex(function (item) { return item.id === record.id; }); if (index < 0) return;
-    records[index] = Object.assign({}, records[index], { [field]:value }); if (field === 'date') records[index].needsDate = !value; await saveRecords(records); record = records[index]; updateFieldValue(field, value, container); setEditing(container, button, false); showToast('已保存' + ({ title:'事件标题', category:'活动分类', date:'活动时间', description:'原始记录' }[field]));
+    if (!startWrite()) return;
+    button.disabled = true;
+    try {
+      var changes = { [field]:value };
+      if (field === 'date') changes.needsDate = !value;
+      var shared = await saveDetail(changes);
+      updateFieldValue(field, value, container);
+      setEditing(container, button, false);
+      showToast(shared ? '修改已保存' : '修改已保存到当前浏览器');
+    } catch (error) { showToast('保存失败：' + error.message); }
+    finally { button.disabled = false; endWrite(); }
   });
-  document.getElementById('detail-file-upload').addEventListener('change', function (e) { updateAttachments(record.id, 'files', Array.from(e.target.files || [])); });
-  document.getElementById('detail-photo-upload').addEventListener('change', function (e) { updateAttachments(record.id, 'photos', Array.from(e.target.files || [])); });
-  main.addEventListener('click', function (e) { var photoButton = e.target.closest('[data-remove-photo]'); var fileButton = e.target.closest('[data-remove-file]'); if (photoButton) removeAttachment(record.id, 'photos', Number(photoButton.dataset.removePhoto)); if (fileButton) removeAttachment(record.id, 'files', Number(fileButton.dataset.removeFile)); });
-  document.getElementById('delete-record').addEventListener('click', async function () { if (window.confirm('确定删除这条经历吗？删除后无法恢复。')) { var storedMedia = (record.files || []).concat(record.photos || []).filter(function (item) { return item && typeof item === 'object'; }); await Promise.all(storedMedia.map(function (item) { return deleteMedia(item.id); })); await saveRecords(getRecords().filter(function (r) { return r.id !== record.id; })); location.href = '/library'; } });
+  async function addAttachments(field, input) {
+    var uploads = Array.from(input.files);
+    input.value = '';
+    if (!uploads.length || !startWrite()) return;
+    var stored = [];
+    var saveStarted = false;
+    try {
+      var existing = record[field] || [];
+      validateUploads(field, uploads, existing.length);
+      for (var file of uploads) stored.push(await storeMedia(file));
+      saveStarted = true;
+      var shared = await saveDetail({ [field]:existing.concat(stored) });
+      var browserOnly = stored.some(function (item) { return item.browserOnly; });
+      refreshDetail(shared && !browserOnly ? '附件已加入记录' : '附件原文件已保存到当前浏览器');
+    } catch (error) {
+      if (!saveStarted) await cleanUpMedia(stored);
+      showToast('添加附件失败：' + error.message);
+      endWrite();
+    }
+  }
+  function refreshDetail(message) {
+    showToast(message);
+    setTimeout(function () { location.reload(); }, 650);
+  }
+  document.getElementById('detail-file-upload').addEventListener('change', function (event) { void addAttachments('files', event.currentTarget); });
+  document.getElementById('detail-photo-upload').addEventListener('change', function (event) { void addAttachments('photos', event.currentTarget); });
+  main.addEventListener('click', async function (event) {
+    var download = event.target.closest('[data-download-media]');
+    if (download && !download.disabled) {
+      download.disabled = true;
+      try {
+        var item = await getStoredMedia(download.dataset.downloadMedia);
+        if (!item || !item.blob) throw new Error('当前浏览器找不到原文件');
+        downloadBlob(item.blob, item.name);
+      } catch (error) { showToast('附件下载失败：' + error.message); }
+      finally { download.disabled = false; }
+      return;
+    }
+    var remove = event.target.closest('[data-remove-photo], [data-remove-file]');
+    if (!remove || !startWrite()) return;
+    try {
+      var field = remove.hasAttribute('data-remove-photo') ? 'photos' : 'files';
+      var index = Number(remove.dataset.removePhoto ?? remove.dataset.removeFile);
+      var attachments = (record[field] || []).slice();
+      var removed = attachments.splice(index, 1);
+      var shared = await saveDetail({ [field]:attachments });
+      if (shared || !hasProjectFileServer) await cleanUpMedia(removed);
+      refreshDetail(shared ? '附件已删除' : '附件已从当前浏览器的记录中移除');
+    } catch (error) {
+      showToast('删除附件失败：' + error.message);
+      endWrite();
+    }
+  });
+  document.getElementById('delete-record').addEventListener('click', async function () {
+    if (writing || !window.confirm('确定删除这条经历吗？删除后无法恢复。') || !startWrite()) return;
+    try {
+      var shared = await saveRecords(getRecords().filter(function (item) { return item.id !== record.id; }));
+      if (shared || !hasProjectFileServer) await cleanUpMedia((record.files || []).concat(record.photos || []));
+      location.href = '/library';
+    } catch (error) {
+      showToast('删除记录失败：' + error.message);
+      endWrite();
+    }
+  });
 }
-
-async function updateAttachments(recordId, field, uploads) { if (!uploads.length) return; var stored = await Promise.all(uploads.map(storeMedia)); var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); records[index][field] = (records[index][field] || []).concat(stored); await saveRecords(records); showToast('附件已加入记录'); setTimeout(function () { location.reload(); }, 350); }
-async function removeAttachment(recordId, field, attachmentIndex) { var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); var removed = records[index][field][attachmentIndex]; if (removed && typeof removed === 'object') await deleteMedia(removed.id); records[index][field].splice(attachmentIndex, 1); await saveRecords(records); showToast('附件已删除'); setTimeout(function () { location.reload(); }, 350); }
 
 function initSettings() {
-  var settings = getSettings(); var deepseekInput = document.getElementById('deepseek-key'); var glmInput = document.getElementById('glm-key');
-  deepseekInput.value = ENV_AI_KEYS.deepseek ? '' : settings.deepseek || ''; deepseekInput.disabled = Boolean(ENV_AI_KEYS.deepseek); if (ENV_AI_KEYS.deepseek) deepseekInput.placeholder = '已由本机环境配置';
-  glmInput.value = ENV_AI_KEYS.glm ? '' : settings.glm || ''; glmInput.disabled = Boolean(ENV_AI_KEYS.glm); if (ENV_AI_KEYS.glm) glmInput.placeholder = '已由本机环境配置';
+  var settings = getSettings();
+  var cloudProxy = isCloudProxyEnabled();
+  var proxyEnabled = AI_PROXY_ENABLED || cloudProxy;
+  var accessCodeInput = document.getElementById('ai-access-code');
+  var deepseekInput = document.getElementById('deepseek-key');
+  var glmInput = document.getElementById('glm-key');
+  document.getElementById('proxy-ai-settings').hidden = !proxyEnabled;
+  document.getElementById('direct-ai-settings').hidden = !DIRECT_AI_ALLOWED;
+  document.getElementById('save-ai-settings').hidden = !proxyEnabled && !DIRECT_AI_ALLOWED;
+  if (proxyEnabled) accessCodeInput.value = getArchiveAccessCode();
+  if (cloudProxy) document.querySelector('label[for="ai-access-code"]').textContent = '档案访问码';
+  if (DIRECT_AI_ALLOWED) {
+    [[deepseekInput, 'deepseek'], [glmInput, 'glm']].forEach(function (entry) {
+      var input = entry[0]; var key = entry[1];
+      input.disabled = Boolean(ENV_AI_KEYS[key]);
+      input.value = input.disabled ? '' : settings[key] || '';
+      if (input.disabled) input.placeholder = '已由本机开发环境配置';
+    });
+  }
   updateCategoryList(); updateApiStatus();
-  document.getElementById('settings-form').addEventListener('submit', function (e) { e.preventDefault(); var current = getSettings(); saveSettings(Object.assign({}, current, { deepseek:ENV_AI_KEYS.deepseek ? current.deepseek : deepseekInput.value.trim(), glm:ENV_AI_KEYS.glm ? current.glm : glmInput.value.trim() })); updateApiStatus(); showToast('设置已保存到当前浏览器'); });
+  document.getElementById('settings-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var code = accessCodeInput.value.trim();
+    var codeChanged = proxyEnabled && getArchiveAccessCode() !== code;
+    if (proxyEnabled) setArchiveAccessCode(code);
+    if (DIRECT_AI_ALLOWED) {
+      var current = getSettings();
+      if (!deepseekInput.disabled) current.deepseek = deepseekInput.value.trim();
+      if (!glmInput.disabled) current.glm = glmInput.value.trim();
+      saveSettings(current);
+    }
+    updateApiStatus();
+    showToast('设置已保存');
+    if (cloudProxy && codeChanged) location.reload();
+  });
   document.getElementById('category-form').addEventListener('submit', async function (e) { e.preventDefault(); var input = document.getElementById('custom-category'); var value = input.value.trim(); if (!value) return; var next = getSettings(); next.categories = (next.categories || []).concat(value).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(next); input.value = ''; updateCategoryList(); showToast('自定义分类已添加'); } catch (error) { showToast(error.message); } });
 }
-function updateApiStatus() { var aiKeys = getAiKeys(); var status = document.getElementById('api-status'); var text = status.querySelector('.api-status-text'); var ready = Boolean(aiKeys.deepseek || aiKeys.glm); var fromEnvironment = Boolean(ENV_AI_KEYS.deepseek || ENV_AI_KEYS.glm); status.classList.toggle('ready', ready); text.textContent = fromEnvironment ? 'AI 已由本机环境预配置，无需手动填写 Key' : ready ? '已保存 Key，本地调用接口已准备就绪' : '尚未连接真实模型，当前使用本地演示分析'; }
+function updateApiStatus() {
+  var keys = getAiKeys();
+  var status = document.getElementById('api-status');
+  var text = status.querySelector('.api-status-text');
+  status.classList.toggle('ready', Boolean(keys.deepseek || keys.glm));
+  if (keys.deepseek?.accessCode) text.textContent = '已保存 AI 访问码，将通过站点连接模型';
+  else if (keys.deepseek && keys.glm) text.textContent = '已配置文字、附件和语音模型';
+  else if (keys.deepseek) text.textContent = '已配置文字模型，可继续连接 GLM 来分析附件和转写语音';
+  else if (keys.glm) text.textContent = '已配置附件和语音模型，可继续连接 DeepSeek 来使用 AI 对话';
+  else if (AI_PROXY_ENABLED) text.textContent = '填写 AI 访问码可启用模型，当前使用本地对话和摘要';
+  else text.textContent = '当前使用本地对话和摘要';
+}
 function updateCategoryList() { var list = document.getElementById('custom-category-list'); if (list) list.innerHTML = (getSettings().categories || []).map(function (c) { return '<span class="custom-category">' + esc(c) + '</span>'; }).join('') || '<span class="help-text">还没有自定义分类</span>'; }
 
 function renderIcons() {
@@ -944,11 +1523,17 @@ function renderIcons() {
   });
 }
 
+export const archiveReady = Promise.resolve().then(syncArchiveFromProject).catch(function (error) {
+  console.warn('[MyArchive] Archive initialization failed:', error);
+  return { ready:false, mode:isCloudConfigured() ? 'cloud' : 'local', error:error };
+});
+
 async function init() {
-  if (getCurrentPage() === 'settings') { location.replace('/'); return; }
-  var storageStatus = await syncArchiveFromProject();
-  if (storageStatus.ready) await migrateClusteredNotes();
-  initShell();
+  var storageStatus = await archiveReady;
+  if (storageStatus.ready && hasProjectFileServer && !isCloudProxyEnabled()) {
+    migrateLegacyMedia(getRecords()).catch(function (error) { console.warn('[MyArchive] Legacy media migration failed:', error); });
+  }
+  initShell(storageStatus);
   var page = getCurrentPage();
   if (page === 'home') initHome();
   if (page === 'record') initRecord();
@@ -960,7 +1545,9 @@ async function init() {
   if (page === 'detail') initDetail();
   if (page === 'settings') initSettings();
   renderIcons();
-  if (!storageStatus.ready && storageStatus.mode === 'cloud') showToast('云端暂不可用，当前显示本地缓存');
+  if (archiveAccessRequired) showToast('请在设置中填写共享空间访问码');
+  else if (!storageStatus.ready && isCloudProxyEnabled()) showToast('暂时无法访问云端数据，请刷新重试');
+  else if (!storageStatus.ready && storageStatus.mode === 'cloud') showToast(isCloudProxyEnabled() ? '云端暂不可用，请稍后刷新重试' : '云端暂不可用，当前显示本地缓存');
   else if (!storageStatus.ready) showToast('项目共享存储暂不可用，当前显示本地缓存');
   else if (storageStatus.migrated) showToast('本地数据已上传：' + storageStatus.records + ' 条事件，' + storageStatus.notes + ' 条随手记');
 }

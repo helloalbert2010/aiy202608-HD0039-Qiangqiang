@@ -4,13 +4,16 @@
   var RECORDS_KEY = 'ji-records-v1';
   var NOTES_KEY = 'ji-notes-v1';
   var SETTINGS_KEY = 'ji-settings-v1';
+  var MOBILE_SYNC_KEY = 'ji-mobile-proxy-migrated-v1';
+  var PENDING_RECORDS_KEY = 'ji-mobile-pending-records-v1';
+  var PENDING_NOTES_KEY = 'ji-mobile-pending-notes-v1';
   var DEFAULT_CATEGORIES = ['学术竞赛','体育竞赛','综合竞赛','学术活动','探索类活动','研学活动','领导力活动','研究和探究','艺术活动','实习','随手记'];
   var currentView = 'home';
   var toastTimer;
   var recordTranscript = '';
   var recordCompleted = false;
-  var cloud = { url:'', key:'', configured:false, online:false, syncing:false };
-  var ai = { deepseek:'', glm:'' };
+  var cloud = { configured:false, online:false, syncing:false };
+  var ai = { deepseek:false, glm:false };
   var voice = { recorder:null, stream:null, chunks:[], targetId:'', startedAt:0, clock:null, limitTimer:null, transcribing:false };
 
   function readCollection(key) {
@@ -59,100 +62,43 @@
   }
 
   function configureRuntime() {
-    try {
-      var cloudRaw = global.AndroidBridge && global.AndroidBridge.getSupabaseConfig ? global.AndroidBridge.getSupabaseConfig() : '';
-      var cloudConfig = cloudRaw ? JSON.parse(cloudRaw) : {};
-      cloud.url = String(cloudConfig.url || '').replace(/\/$/, '');
-      cloud.key = String(cloudConfig.key || '');
-      cloud.configured = Boolean(cloud.url && cloud.key);
-    } catch (_) {
-      cloud.configured = false;
-    }
-    try {
-      var aiRaw = global.AndroidBridge && global.AndroidBridge.getAiConfig ? global.AndroidBridge.getAiConfig() : '';
-      var aiConfig = aiRaw ? JSON.parse(aiRaw) : {};
-      var local = settings();
-      ai.deepseek = String(aiConfig.deepseek || local.deepseek || '').trim();
-      ai.glm = String(aiConfig.glm || local.glm || '').trim();
-    } catch (_) {
-      ai.deepseek = '';
-      ai.glm = '';
-    }
+    cloud.configured = Boolean(global.AndroidBridge?.hasArchiveAccessCode());
+    ai.deepseek = cloud.configured;
+    ai.glm = cloud.configured;
+    document.getElementById('archive-access').setAttribute('aria-label', cloud.configured ? '管理档案访问码' : '填写档案访问码');
   }
 
-  async function cloudRequest(path, options) {
-    if (!cloud.configured) throw new Error('Supabase 尚未配置');
-    var request = options || {};
-    var headers = Object.assign({ apikey:cloud.key, Authorization:'Bearer ' + cloud.key, Accept:'application/json' }, request.headers || {});
-    if (request.body != null) headers['Content-Type'] = 'application/json';
-    var response = await fetch(cloud.url + '/rest/v1/' + path, Object.assign({}, request, { headers:headers }));
-    var text = await response.text();
-    var data = null;
-    try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
-    if (!response.ok) throw new Error(data && data.message ? data.message : 'HTTP ' + response.status);
-    return data;
+  async function cloudRequest(action, ...args) {
+    var response = await global.postArchive('cloud', { action:action, args:args });
+    return response.data;
   }
-  function validCloudDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')) ? String(value) : null; }
-  function recordToCloudRow(record) {
-    return {
-      id:String(record.id),
-      title:String(record.title || ''),
-      category:String(record.category || ''),
-      occurred_on:validCloudDate(record.date),
-      description:String(record.description || ''),
-      ai_description:String(record.aiDescription || ''),
-      keywords:Array.isArray(record.keywords) ? record.keywords.map(String) : [],
-      uncertainties:Array.isArray(record.uncertainties) ? record.uncertainties.map(String) : [],
-      files:Array.isArray(record.files) ? record.files : [],
-      photos:Array.isArray(record.photos) ? record.photos : [],
-      needs_date:Boolean(record.needsDate),
-      created_via:record.createdVia ? String(record.createdVia) : 'mobile',
-      created_at:new Date(record.createdAt || Date.now()).toISOString()
-    };
-  }
-  function noteToCloudRow(note) {
-    return { id:String(note.id), content:String(note.content || '').trim(), note_date:validCloudDate(note.date), created_at:new Date(note.createdAt || Date.now()).toISOString() };
-  }
-  function cloudRowToRecord(row) {
-    return { id:row.id, title:row.title || '', category:row.category || '', date:row.occurred_on || '', description:row.description || '', aiDescription:row.ai_description || '', keywords:Array.isArray(row.keywords) ? row.keywords : [], uncertainties:Array.isArray(row.uncertainties) ? row.uncertainties : [], files:Array.isArray(row.files) ? row.files : [], photos:Array.isArray(row.photos) ? row.photos : [], createdAt:row.created_at, needsDate:Boolean(row.needs_date), createdVia:row.created_via || undefined };
-  }
-  function cloudRowToNote(row) { return { id:row.id, content:row.content || '', date:row.note_date || '', createdAt:row.created_at }; }
+
   async function upsertCloud(collection, item) {
-    var row = collection === 'records' ? recordToCloudRow(item) : noteToCloudRow(item);
-    if (collection === 'notes' && !row.content) throw new Error('随手记内容不能为空');
-    await cloudRequest(collection + '?on_conflict=id', { method:'POST', headers:{ Prefer:'resolution=merge-duplicates,return=minimal' }, body:JSON.stringify([row]) });
+    await cloudRequest('applyCollectionPatch', collection, { upsert:[item], deleteIds:[] });
     cloud.online = true;
   }
   async function upsertCloudCategory(name) {
-    await cloudRequest('categories?on_conflict=name', { method:'POST', headers:{ Prefer:'resolution=merge-duplicates,return=minimal' }, body:JSON.stringify([{ name:name }]) });
-  }
-  async function readCloudCollections() {
-    var result = await Promise.all([
-      cloudRequest('records?select=*&order=created_at.desc'),
-      cloudRequest('notes?select=*&order=created_at.desc'),
-      cloudRequest('categories?select=name&order=created_at.asc')
-    ]);
-    return {
-      records:(result[0] || []).map(cloudRowToRecord),
-      notes:(result[1] || []).map(cloudRowToNote),
-      categories:(result[2] || []).map(function (row) { return row.name; }).filter(Boolean)
-    };
+    await cloudRequest('upsertCategories', [name]);
   }
   async function syncFromCloud() {
     if (!cloud.configured || cloud.syncing) return;
     cloud.syncing = true;
-    var localRecords = records();
-    var localNotes = notes();
     try {
-      var remote = await readCloudCollections();
+      var remote = await cloudRequest('readArchive');
       var remoteRecordIds = new Set(remote.records.map(function (item) { return String(item.id); }));
       var remoteNoteIds = new Set(remote.notes.map(function (item) { return String(item.id); }));
-      var localOnlyRecords = localRecords.filter(function (item) { return !remoteRecordIds.has(String(item.id)); });
-      var localOnlyNotes = localNotes.filter(function (item) { return !remoteNoteIds.has(String(item.id)); });
-      for (var recordIndex = 0; recordIndex < localOnlyRecords.length; recordIndex += 1) await upsertCloud('records', localOnlyRecords[recordIndex]);
-      for (var noteIndex = 0; noteIndex < localOnlyNotes.length; noteIndex += 1) await upsertCloud('notes', localOnlyNotes[noteIndex]);
+      var firstSync = !localStorage.getItem(MOBILE_SYNC_KEY);
+      var pendingRecords = readCollection(PENDING_RECORDS_KEY);
+      var pendingNotes = readCollection(PENDING_NOTES_KEY);
+      var localOnlyRecords = records().filter(function (item) { return !remoteRecordIds.has(item.id) && (pendingRecords.includes(item.id) || (firstSync && /^(r|record)-mobile-/.test(item.id))); });
+      var localOnlyNotes = notes().filter(function (item) { return !remoteNoteIds.has(item.id) && (pendingNotes.includes(item.id) || (firstSync && /^note-mobile-/.test(item.id))); });
+      for (var record of localOnlyRecords) await upsertCloud('records', record);
+      for (var note of localOnlyNotes) await upsertCloud('notes', note);
       writeCollection(RECORDS_KEY, remote.records.concat(localOnlyRecords));
       writeCollection(NOTES_KEY, remote.notes.concat(localOnlyNotes));
+      localStorage.setItem(MOBILE_SYNC_KEY, '1');
+      writeCollection(PENDING_RECORDS_KEY, []);
+      writeCollection(PENDING_NOTES_KEY, []);
       var localSettings = settings();
       localSettings.categories = remote.categories;
       saveSettings(localSettings);
@@ -160,9 +106,9 @@
       fillCategoryOptions();
       render();
       showToast(localOnlyRecords.length || localOnlyNotes.length ? '云端已连接，本机数据已同步' : '云端数据已同步');
-    } catch (_) {
+    } catch (error) {
       cloud.online = false;
-      showToast('云端暂时不可用，已保留本机缓存');
+      showToast('同步失败：' + error.message);
     } finally {
       cloud.syncing = false;
     }
@@ -201,10 +147,12 @@
     var input = document.getElementById('home-note-input');
     var content = input.value.trim();
     if (!content) { showToast('先写下一点内容吧'); input.focus(); return; }
+    if (cloud.syncing) { showToast('档案正在同步，请稍后保存'); return; }
     var now = new Date();
     var item = { id:'note-mobile-' + Date.now(), content:content, date:localDateKey(now), createdAt:now.toISOString() };
     try {
       if (cloud.configured) await upsertCloud('notes', item);
+      else writeCollection(PENDING_NOTES_KEY, readCollection(PENDING_NOTES_KEY).concat(item.id));
       var list = notes();
       list.unshift(item);
       writeCollection(NOTES_KEY, list);
@@ -319,7 +267,7 @@
       return;
     }
     if (voice.transcribing) { showToast('上一段录音正在由 GLM 转写'); return; }
-    if (!ai.glm) { showToast('APK 未配置 GLM Key，无法进行语音识别'); return; }
+    if (!ai.glm) { showToast('请填写档案访问码后使用语音识别'); return; }
     if (!navigator.mediaDevices || !global.MediaRecorder) { showToast('当前 WebView 不支持录音'); return; }
     try {
       voice.stream = await navigator.mediaDevices.getUserMedia({ audio:true });
@@ -420,6 +368,7 @@
   async function submitRecord(event) {
     event.preventDefault();
     if (voice.recorder || voice.transcribing) { showToast('请先完成当前语音识别'); return; }
+    if (cloud.syncing) { showToast('档案正在同步，请稍后保存'); return; }
     var title = document.getElementById('record-title').value.trim();
     var category = document.getElementById('record-category').value;
     var dateInput = document.getElementById('record-date');
@@ -433,7 +382,6 @@
     var date = dateInput.value || localDateKey(new Date());
     var dateSource = dateInput.dataset.userChanged === 'true' ? 'manual' : dateInput.dataset.textEvidence ? 'text' : 'default-today';
     if (!global.MobileAI) { showToast('AI 模块加载失败'); return; }
-    if (!cloud.configured) { showToast('Supabase 尚未配置，不能创建共享记录'); return; }
     beginRecordAnalysis();
     try {
       var synthesis = await global.MobileAI.analyzeRecord({ title:title, category:category, date:date, dateSource:dateSource, description:description, transcript:recordTranscript, documents:documents, photos:photos }, ai, allCategories(), function (name, state) {
@@ -462,7 +410,8 @@
         needsDate:false,
         createdVia:'mobile'
       };
-      await upsertCloud('records', item);
+      if (cloud.configured) await upsertCloud('records', item);
+      else writeCollection(PENDING_RECORDS_KEY, readCollection(PENDING_RECORDS_KEY).concat(item.id));
       var list = records().filter(function (saved) { return saved.id !== item.id; });
       list.unshift(item);
       writeCollection(RECORDS_KEY, list);
@@ -508,6 +457,9 @@
         document.getElementById('library-notes').style.display = recordsTab ? 'none' : '';
       }
     });
+    document.getElementById('archive-access').addEventListener('click', function () {
+      if (global.AndroidBridge) global.AndroidBridge.editArchiveAccessCode();
+    });
     document.getElementById('home-note-save').addEventListener('click', saveNote);
     document.getElementById('record-photos').addEventListener('change', renderPendingAttachments);
     document.getElementById('record-files').addEventListener('change', renderPendingAttachments);
@@ -524,8 +476,13 @@
     resetRecordFlow();
     go('home');
     syncFromCloud();
+    global.onArchiveAccessChanged = function () {
+      configureRuntime();
+      if (cloud.configured) syncFromCloud();
+      else showToast('访问码已清除，当前显示本机记录');
+    };
     global.mobileBack = function () { if (currentView !== 'home') { go('home'); return true; } return false; };
   }
 
-  global.MyArchiveMobileApp = { start:start };
+  start();
 }(window));
