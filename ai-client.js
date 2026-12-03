@@ -71,20 +71,37 @@ export async function analyzeTextWithDeepSeek(apiKey, prompt) {
 }
 
 export async function chatWithDeepSeek(apiKey, messages, records, notes = [], selectedRecordIds = [], signal) {
-  const recordContext = (records || []).map((record) => ({
-    id: record.id,
-    title: record.title,
-    category: record.category,
-    date: record.date,
-    summary: record.aiDescription || record.description,
-    keywords: record.keywords || []
+  const selectedIds = new Set(selectedRecordIds);
+  const orderedRecords = (records || []).slice().sort((a, b) => Number(selectedIds.has(b.id)) - Number(selectedIds.has(a.id)));
+  const history = messages.slice(-12).map((message) => ({
+    role:message.role,
+    content:String(message.content || '').slice(-4000)
   }));
-  const noteContext = (notes || []).map((note) => ({
-    id: note.id,
-    date: note.date,
-    createdAt: note.createdAt,
-    content: note.content
-  }));
+  const recordContext = [];
+  let recordBudget = 75000;
+  for (const record of orderedRecords) {
+    const item = {
+      id: record.id,
+      title: record.title,
+      category: record.category,
+      date: record.date,
+      summary: String(record.aiDescription || record.description || '').slice(0, selectedIds.has(record.id) ? 2500 : 500),
+      keywords: (record.keywords || []).slice(0, 12)
+    };
+    const size = JSON.stringify(item).length + 1;
+    if (size > recordBudget) continue;
+    recordBudget -= size;
+    recordContext.push(item);
+  }
+  const noteContext = [];
+  let noteBudget = 22000;
+  for (const note of notes || []) {
+    const item = { id:note.id, date:note.date, createdAt:note.createdAt, content:String(note.content || '').slice(0, 500) };
+    const size = JSON.stringify(item).length + 1;
+    if (size > noteBudget) continue;
+    noteBudget -= size;
+    noteContext.push(item);
+  }
   const data = await requestModel('text', DEEPSEEK_ENDPOINT, apiKey, {
     model: 'deepseek-v4-pro',
     messages: [
@@ -92,7 +109,7 @@ export async function chatWithDeepSeek(apiKey, messages, records, notes = [], se
         role: 'system',
         content: '你是 MyArchive 的长期经历助手。你可以同时参考用户的正式事件经历和随手记来理解用户，但只有用户明确需要筛选、回顾或改写经历时才推荐正式事件记录。不要把随手记编造成正式事件，也不要为随手记返回 recordId。用户在本轮明确引用的事件必须优先回答，并允许一次引用多个事件。需求不清楚时，一次只追问一个最有帮助的问题。如果用户想新建或记录一段经历，先自然回应并简短复述已经听到的信息，再用温和、容易展开的方式一次只问一个具体问题；按“发生了什么、用户做了什么、结果或影响”逐步了解，已经说过的不要重复询问。禁止一次列出标题、主题、角色、收获等信息清单，也不要像填写问卷一样连续发问。当用户要求 Word 或 PDF 时，先正常完成内容，再返回可下载文档描述。请输出 JSON：{"reply":"给用户看的自然语言回复","intent":"chat|retrieve|rewrite|document","recordIds":["匹配的正式事件 id"],"document":{"format":"word|pdf","title":"文档标题","content":"完整文档正文"}|null}。本轮明确引用的事件 id：' + JSON.stringify(selectedRecordIds) + '。正式事件经历如下：' + JSON.stringify(recordContext) + '。用户随手记如下：' + JSON.stringify(noteContext)
       },
-      ...messages.slice(-12)
+      ...history
     ],
     thinking: { type: 'disabled' },
     response_format: { type: 'json_object' },
