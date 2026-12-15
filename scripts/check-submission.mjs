@@ -102,7 +102,7 @@ try {
 }
 
 const envExample = existsSync(resolve(root, '.env.example')) ? readFileSync(resolve(root, '.env.example'), 'utf8') : '';
-const credentialVariables = new Set(['VITE_SUPABASE_URL', 'VITE_SUPABASE_PUBLISHABLE_KEY', 'VITE_DEEPSEEK_API_KEY', 'VITE_GLM_API_KEY', 'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY', 'AGENT_API_URL', 'AGENT_API_KEY']);
+const credentialVariables = new Set(['VITE_SUPABASE_URL', 'VITE_SUPABASE_PUBLISHABLE_KEY', 'VITE_DEEPSEEK_API_KEY', 'DEEPSEEK_API_KEY', 'ARCHIVE_AI_ACCESS_CODE', 'VITE_GLM_API_KEY', 'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY', 'AGENT_API_URL', 'AGENT_API_KEY']);
 for (const line of envExample.split(/\r?\n/)) {
   if (!line || line.trim().startsWith('#') || !line.includes('=')) continue;
   const [name, ...rest] = line.split('=');

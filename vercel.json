@@ -2,6 +2,11 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
   "trailingSlash": false,
+  "functions": {
+    "api/archive-ai.js": {
+      "maxDuration": 45
+    }
+  },
   "redirects": [
     {
       "source": "/index",

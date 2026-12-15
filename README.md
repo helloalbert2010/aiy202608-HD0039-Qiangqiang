@@ -163,7 +163,9 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `sessionStorage` | `ji-chat-v2` | 当前会话聊天记录 |
 | IndexedDB | `ji-media-v1` / `uploads` | 旧附件迁移来源和共享接口不可用时的兜底 |
 
-比赛演示可在被 Git 忽略的 `.env.local` 中配置 `VITE_DEEPSEEK_API_KEY` 和 `VITE_GLM_API_KEY`，启动 Vite 后页面会自动使用它们，评委无需填写 Key。当前请求从浏览器直接发往 DeepSeek 和 GLM，因此生产环境必须改为由受控服务端代理请求、保存密钥并执行鉴权；不要将真实生产 Key 放在浏览器中。
+Web 端的 DeepSeek 文字分析和 AI 对话通过 Vercel 的 `/api/archive-ai` 调用。在 Vercel 的 Production 环境配置 Secret 类型的 `DEEPSEEK_API_KEY` 和 `ARCHIVE_AI_ACCESS_CODE` 后重新部署。访问码使用独立随机生成的 32 至 128 个 ASCII 可见字符，使用者在站点「设置」页输入该访问码。旧的 `VITE_DEEPSEEK_API_KEY` 可从 Vercel 环境变量移除。
+
+代理在转发前检查访问码、限制输入与模型输出，并在每个函数实例内限制请求频率。实例限流会随扩容和重启重置。全站费用可在 DeepSeek 控制台查看。旧 Android 安装包需要升级才能使用这条代理。GLM 的本地演示配置沿用 `VITE_GLM_API_KEY`，该配置会由 Vite 写入网页构建产物。
 
 ## Supabase 数据库准备
 
