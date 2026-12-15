@@ -266,15 +266,17 @@ async function migrateClusteredNotes() {
 function getSettings() {
   try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || { categories:[], deepseek:'', glm:'' }; } catch (e) { return { categories:[], deepseek:'', glm:'' }; }
 }
-const ENV_AI_KEYS = {
-  deepseek:String(import.meta.env.VITE_DEEPSEEK_API_KEY || '').trim(),
-  glm:String(import.meta.env.VITE_GLM_API_KEY || '').trim()
-};
+const AI_ACCESS_KEY = 'ji-ai-access-code-v1';
+const ENV_GLM_KEY = String(import.meta.env.VITE_GLM_API_KEY || '').trim();
+
+function getAiAccessCode() {
+  return sessionStorage.getItem(AI_ACCESS_KEY) || '';
+}
 function getAiKeys() {
   var settings = getSettings();
   return {
-    deepseek:ENV_AI_KEYS.deepseek || String(settings.deepseek || '').trim(),
-    glm:ENV_AI_KEYS.glm || String(settings.glm || '').trim()
+    deepseek:getAiAccessCode(),
+    glm:ENV_GLM_KEY || String(settings.glm || '').trim()
   };
 }
 function saveSettings(settings) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -369,7 +371,7 @@ function getCompanionDays(records) {
 
 function navMarkup(active) {
   var items = [
-    ['home','home','首页','/'], ['record','pen-line','开始记录','/record'], ['library','library-big','我的记录','/library'], ['chat','message-circle','AI 对话','/chat'], ['notes','notebook-pen','我的随手记','/notes'], ['growth','radar','成长画像','/growth'], ['atlas','orbit','事件星球','/atlas'], ['calendar','calendar-days','日历','/calendar']
+    ['home','home','首页','/'], ['record','pen-line','开始记录','/record'], ['library','library-big','我的记录','/library'], ['chat','message-circle','AI 对话','/chat'], ['notes','notebook-pen','我的随手记','/notes'], ['growth','radar','成长画像','/growth'], ['atlas','orbit','事件星球','/atlas'], ['calendar','calendar-days','日历','/calendar'], ['settings','settings-2','设置','/settings']
   ];
   var html = '<a class="brand" href="/" aria-label="MyArchive 首页"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">MyArchive</span><span class="brand-caption">PERSONAL ARCHIVE</span></a><nav class="sidebar-nav" aria-label="主要导航">';
   items.forEach(function (item) { html += '<a class="nav-item ' + (active === item[0] ? 'active' : '') + '" href="' + item[3] + '" title="' + item[2] + '" aria-label="' + item[2] + '"><span class="nav-icon"><i data-lucide="' + item[1] + '"></i></span><span>' + item[2] + '</span></a>'; });
@@ -927,14 +929,41 @@ async function updateAttachments(recordId, field, uploads) { if (!uploads.length
 async function removeAttachment(recordId, field, attachmentIndex) { var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); var removed = records[index][field][attachmentIndex]; if (removed && typeof removed === 'object') await deleteMedia(removed.id); records[index][field].splice(attachmentIndex, 1); await saveRecords(records); showToast('附件已删除'); setTimeout(function () { location.reload(); }, 350); }
 
 function initSettings() {
-  var settings = getSettings(); var deepseekInput = document.getElementById('deepseek-key'); var glmInput = document.getElementById('glm-key');
-  deepseekInput.value = ENV_AI_KEYS.deepseek ? '' : settings.deepseek || ''; deepseekInput.disabled = Boolean(ENV_AI_KEYS.deepseek); if (ENV_AI_KEYS.deepseek) deepseekInput.placeholder = '已由本机环境配置';
-  glmInput.value = ENV_AI_KEYS.glm ? '' : settings.glm || ''; glmInput.disabled = Boolean(ENV_AI_KEYS.glm); if (ENV_AI_KEYS.glm) glmInput.placeholder = '已由本机环境配置';
-  updateCategoryList(); updateApiStatus();
-  document.getElementById('settings-form').addEventListener('submit', function (e) { e.preventDefault(); var current = getSettings(); saveSettings(Object.assign({}, current, { deepseek:ENV_AI_KEYS.deepseek ? current.deepseek : deepseekInput.value.trim(), glm:ENV_AI_KEYS.glm ? current.glm : glmInput.value.trim() })); updateApiStatus(); showToast('设置已保存到当前浏览器'); });
+  var settings = getSettings();
+  var accessInput = document.getElementById('archive-ai-access-code');
+  var glmInput = document.getElementById('glm-key');
+  accessInput.value = getAiAccessCode();
+  glmInput.value = ENV_GLM_KEY ? '' : settings.glm || '';
+  glmInput.disabled = Boolean(ENV_GLM_KEY);
+  if (ENV_GLM_KEY) glmInput.placeholder = '已由环境配置';
+  updateCategoryList();
+  updateApiStatus();
+  document.getElementById('settings-form').addEventListener('submit', function (event) {
+    event.preventDefault();
+    var code = accessInput.value.trim();
+    if (code && !/^[!-~]{32,128}$/.test(code)) {
+      showToast('请输入站点分配的 AI 访问码');
+      return;
+    }
+    if (code) sessionStorage.setItem(AI_ACCESS_KEY, code);
+    else sessionStorage.removeItem(AI_ACCESS_KEY);
+    var current = getSettings();
+    delete current.deepseek;
+    if (!ENV_GLM_KEY) current.glm = glmInput.value.trim();
+    saveSettings(current);
+    updateApiStatus();
+    showToast('AI 设置已保存');
+  });
   document.getElementById('category-form').addEventListener('submit', async function (e) { e.preventDefault(); var input = document.getElementById('custom-category'); var value = input.value.trim(); if (!value) return; var next = getSettings(); next.categories = (next.categories || []).concat(value).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(next); input.value = ''; updateCategoryList(); showToast('自定义分类已添加'); } catch (error) { showToast(error.message); } });
 }
-function updateApiStatus() { var aiKeys = getAiKeys(); var status = document.getElementById('api-status'); var text = status.querySelector('.api-status-text'); var ready = Boolean(aiKeys.deepseek || aiKeys.glm); var fromEnvironment = Boolean(ENV_AI_KEYS.deepseek || ENV_AI_KEYS.glm); status.classList.toggle('ready', ready); text.textContent = fromEnvironment ? 'AI 已由本机环境预配置，无需手动填写 Key' : ready ? '已保存 Key，本地调用接口已准备就绪' : '尚未连接真实模型，当前使用本地演示分析'; }
+function updateApiStatus() {
+  var keys = getAiKeys();
+  var status = document.getElementById('api-status');
+  status.classList.toggle('ready', Boolean(keys.deepseek || keys.glm));
+  status.querySelector('.api-status-text').textContent = keys.deepseek
+    ? 'DeepSeek 访问码已保存在当前标签页'
+    : '填写站点 AI 访问码以启用 DeepSeek';
+}
 function updateCategoryList() { var list = document.getElementById('custom-category-list'); if (list) list.innerHTML = (getSettings().categories || []).map(function (c) { return '<span class="custom-category">' + esc(c) + '</span>'; }).join('') || '<span class="help-text">还没有自定义分类</span>'; }
 
 function renderIcons() {
@@ -945,7 +974,6 @@ function renderIcons() {
 }
 
 async function init() {
-  if (getCurrentPage() === 'settings') { location.replace('/'); return; }
   var storageStatus = await syncArchiveFromProject();
   if (storageStatus.ready) await migrateClusteredNotes();
   initShell();
