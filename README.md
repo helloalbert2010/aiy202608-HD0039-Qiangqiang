@@ -111,7 +111,7 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `/record` | `record.html` | 新建经历、上传资料、生成摘要 |
 | `/library` | `library.html` | 经历库与筛选 |
 | `/detail?id=...` | `detail.html` | 记录详情、编辑和附件管理 |
-| `/chat` | `chat.html` | 与经历助手对话和检索 |
+| `/chat` | `chat.html` | 与经历助手对话和检索，在本机搜索、置顶和管理历史对话 |
 | `/calendar` | `calendar.html` | 按日期查看事件与随手记 |
 | `/notes` | `notes.html` | 按时间查看所有随手记正文 |
 | `/atlas` | `atlas.html` | 事件关系星球 |
@@ -160,8 +160,12 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `localStorage` | `ji-records-v1` | 经历记录本地副本与旧数据迁移来源 |
 | `localStorage` | `ji-notes-v1` | 随手记本地副本与旧数据迁移来源 |
 | `localStorage` | `ji-settings-v1` | 自定义分类和旧设置兼容数据 |
-| `sessionStorage` | `ji-chat-v2` | 当前会话聊天记录 |
+| IndexedDB | `ji-chat-history-v1` / `conversations` | 当前浏览器的历史对话、引用和生成文档 |
+| `sessionStorage` | `ji-chat-active-v1` | 当前标签页选中的对话 ID |
+| `sessionStorage` | `ji-chat-v2` | 旧版对话，只在成功迁移到本地历史库后移除 |
 | IndexedDB | `ji-media-v1` / `uploads` | 旧附件迁移来源和共享接口不可用时的兜底 |
+
+聊天历史仅保存在当前网站的浏览器存储中，不同步到 Supabase 或项目共享文件。清除网站数据会删除这些对话。同一浏览器配置下的其他使用者也能打开它们。使用在线 AI 发送消息时，模型仍会收到当前对话最近最多 12 条消息及原有的经历和随手记上下文。浏览和管理历史对话不会调用模型。
 
 Web 端的 AI 请求通过 Vercel 的 `/api/archive-ai` 转发。将 `DEEPSEEK_API_KEY` 和 `GLM_API_KEY` 配置为 Vercel 服务端 Secret，禁止加 `VITE_` 前缀。
 

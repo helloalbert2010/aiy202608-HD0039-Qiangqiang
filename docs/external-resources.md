@@ -11,7 +11,6 @@ Runtime packages and exact versions are declared in `package.json` and `package-
 | Three.js | 3D event atlas | MIT, <https://github.com/mrdoob/three.js> |
 | Lucide | Interface icons | ISC, <https://github.com/lucide-icons/lucide> |
 | docx | Word export | MIT, <https://github.com/dolanmiu/docx> |
-| html2canvas | Browser capture for PDF export | MIT, <https://github.com/niklasvh/html2canvas> |
 | jsPDF | PDF export | MIT, <https://github.com/parallax/jsPDF> |
 
 ## Models And Services
@@ -26,6 +25,7 @@ Runtime packages and exact versions are declared in `package.json` and `package-
 ## Fonts And Images
 
 - Google Fonts: Manrope, DM Mono, and Noto Sans SC are loaded from `fonts.googleapis.com`; their upstream font licenses apply.
+- Chat PDF exports load Noto Sans SC Regular from the app on demand via [@expo-google-fonts/noto-sans-sc](https://www.npmjs.com/package/@expo-google-fonts/noto-sans-sc). The [SIL Open Font License](../public/NotoSansSC-OFL.txt) is distributed with the app.
 - Seed record photos use remote Unsplash URLs embedded in `app.js`. The images remain hosted by Unsplash and are Demo placeholders, not user evidence.
 - `logo.png` is a team-provided project asset. The team must retain its creation/source record for any use beyond this submission.
 - `docs/assets/myarchive-mobile-home.png` is a screenshot of the team's product UI captured on 2026-08-06 and contains no real user record.

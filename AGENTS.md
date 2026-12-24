@@ -16,7 +16,9 @@
 - 上传附件的共享主存储：项目内且被 Git 忽略的 `data/media/`。
 - 经历记录与随手记的浏览器读取缓存/旧数据迁移来源：`localStorage['ji-records-v1']`、`localStorage['ji-notes-v1']`。
 - 设置和本地 Key：`localStorage['ji-settings-v1']`。
-- 聊天会话：`sessionStorage['ji-chat-v2']`。
+- 聊天历史和生成文档：IndexedDB `ji-chat-history-v1` 的 `conversations` object store。仅当前浏览器本地保留，不进入事件、随手记或云端同步。
+- 当前标签页的聊天会话选择：`sessionStorage['ji-chat-active-v1']`。
+- 旧版聊天兼容来源：`sessionStorage['ji-chat-v2']`。迁移成功后才移除。
 - 旧附件迁移来源和共享接口不可用时的兜底：IndexedDB `ji-media-v1` 的 `uploads` object store。
 - 读取已有数据时要保持向后兼容，除非安排单独的数据迁移。不要随意重命名这些键。
 

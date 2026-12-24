@@ -10,7 +10,7 @@
     "build": "npm run clean && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "check:mobile-api": "node --test mobile-api/server.test.js",
-    "check": "node scripts/check-project.mjs && node scripts/check-submission.mjs && node scripts/check-audio-chunks.mjs && node scripts/check-growth-profile.mjs && node --test scripts/archive-ai.test.mjs && npm run check:mobile-api",
+    "check": "node scripts/check-project.mjs && node scripts/check-submission.mjs && node scripts/check-audio-chunks.mjs && node scripts/check-growth-profile.mjs && node scripts/check-pdf-content.mjs && node scripts/check-chat-history.mjs && node --test scripts/archive-ai.test.mjs && npm run check:mobile-api",
     "check:submission": "node scripts/check-submission.mjs",
     "verify:mobile-api": "node scripts/verify-mobile-api-live.mjs",
     "verify": "npm run check && npm run build"
@@ -22,9 +22,9 @@
     "vite": "^7.0.0"
   },
   "dependencies": {
+    "@expo-google-fonts/noto-sans-sc": "^0.4.4",
     "@supabase/supabase-js": "^2.112.0",
     "docx": "^9.7.1",
-    "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
     "lucide": "^0.468.0",
     "three": "^0.179.1"

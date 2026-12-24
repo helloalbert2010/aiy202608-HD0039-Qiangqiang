@@ -1,9 +1,16 @@
 const ARCHIVE_AI_ENDPOINT = '/api/archive-ai';
 export const publicAiDemo = typeof __ARCHIVE_AI_PUBLIC_DEMO__ !== 'undefined' && __ARCHIVE_AI_PUBLIC_DEMO__;
 
-async function requestDeepSeek(accessCode, body) {
-  return requestArchiveAi(accessCode, { action:'text', body });
+async function requestDeepSeek(accessCode, body, signal) {
+  return requestArchiveAi(accessCode, { action:'text', body }, signal);
 }
+
+const PDF_GUIDE = [
+  '生成 PDF 时，reply 简短说明整理了什么，把可直接交付给读者的完整成稿放在 document.content 字符串里。title 用具体、简短的纯文本标题，正文不要重复标题、用户指令或下载提示。',
+  '遵循用户指定的文体和原文要求。复盘、报告等先写一两句核心发现，可用 > 标出，再用 ## 具体小标题分节，必要时用 ### 分层。简历突出行动和成果。信件、文书或短文保留自然段落，不强加摘要、分节或列表。',
+  '每个段落或标题单独一行。并列要点用 - ，步骤用 1. 等编号，少量关键词可用 **加粗**。仅在有可比信息时使用带表头和分隔行的 Markdown 表格，控制在 2 至 4 列，单元格写短语。',
+  '只使用材料支持的事实，保留不确定性，不为排版编造日期、数字、引语或成果。不要输出 HTML、代码围栏、装饰符、页码或排版说明。'
+].join('\n');
 
 function boundedContext(items, budget, project) {
   const selected = [];
@@ -65,17 +72,19 @@ export async function logoutArchiveAi() {
   return result;
 }
 
-async function requestArchiveAi(accessCode, body) {
+async function requestArchiveAi(accessCode, body, signal) {
   const token = publicAiDemo || accessCode === 'session' ? '' : String(accessCode || '').trim();
   if (!publicAiDemo && !token && accessCode !== 'session') throw new Error('请先在设置页登录 AI');
   const multipart = body instanceof FormData;
   const headers = { 'X-Archive-AI':'1' };
   if (token) headers.Authorization = 'Bearer ' + token;
   if (!multipart) headers['Content-Type'] = 'application/json';
-  const response = await fetch(ARCHIVE_AI_ENDPOINT, {
+  const options = {
     method:'POST', headers, credentials:publicAiDemo ? 'omit' : 'same-origin',
     mode:'same-origin', redirect:'error', body:multipart ? body : JSON.stringify(body)
-  });
+  };
+  if (signal) options.signal = signal;
+  const response = await fetch(ARCHIVE_AI_ENDPOINT, options);
   const result = await response.json().catch(() => null);
   if (response.status === 401 && !publicAiDemo) {
     handleArchiveAiUnauthorized();
@@ -97,7 +106,7 @@ export async function analyzeTextWithDeepSeek(accessCode, prompt) {
   return data.choices?.[0]?.message?.content || '';
 }
 
-export async function chatWithDeepSeek(accessCode, messages, records, notes = [], selectedRecordIds = []) {
+export async function chatWithDeepSeek(accessCode, messages, records, notes = [], selectedRecordIds = [], signal) {
   const referenced = new Set(selectedRecordIds);
   const orderedRecords = [...(records || [])].sort((a, b) =>
     Number(referenced.has(b.id)) - Number(referenced.has(a.id))
@@ -116,17 +125,22 @@ export async function chatWithDeepSeek(accessCode, messages, records, notes = []
     createdAt: note.createdAt,
     content: String(note.content || '').slice(0, 1600)
   }));
+  const history = messages.slice(-12).map((message) => ({
+    role:message.role,
+    content:String(message.content || '').slice(0, 3000)
+  }));
+  const pdfInstructions = /pdf/i.test(history.at(-1)?.content) ? PDF_GUIDE + '\n' : '';
   const data = await requestDeepSeek(accessCode, {
     messages: [
       {
         role: 'system',
-        content: '你是 MyArchive 的长期经历助手。你可以同时参考用户的正式事件经历和随手记来理解用户，但只有用户明确需要筛选、回顾或改写经历时才推荐正式事件记录。不要把随手记编造成正式事件，也不要为随手记返回 recordId。用户在本轮明确引用的事件必须优先回答，并允许一次引用多个事件。需求不清楚时，一次只追问一个最有帮助的问题。如果用户想新建或记录一段经历，先自然回应并简短复述已经听到的信息，再用温和、容易展开的方式一次只问一个具体问题；按“发生了什么、用户做了什么、结果或影响”逐步了解，已经说过的不要重复询问。禁止一次列出标题、主题、角色、收获等信息清单，也不要像填写问卷一样连续发问。当用户要求 Word 或 PDF 时，先正常完成内容，再返回可下载文档描述。请输出 JSON：{"reply":"给用户看的自然语言回复","intent":"chat|retrieve|rewrite|document","recordIds":["匹配的正式事件 id"],"document":{"format":"word|pdf","title":"文档标题","content":"完整文档正文"}|null}。本轮明确引用的事件 id：' + JSON.stringify(selectedRecordIds) + '。正式事件经历如下：' + JSON.stringify(recordContext) + '。用户随手记如下：' + JSON.stringify(noteContext)
+        content: '你是 MyArchive 的长期经历助手。你可以同时参考用户的正式事件经历和随手记来理解用户，但只有用户明确需要筛选、回顾或改写经历时才推荐正式事件记录。不要把随手记编造成正式事件，也不要为随手记返回 recordId。用户在本轮明确引用的事件必须优先回答，并允许一次引用多个事件。需求不清楚时，一次只追问一个最有帮助的问题。如果用户想新建或记录一段经历，先自然回应并简短复述已经听到的信息，再用温和、容易展开的方式一次只问一个具体问题；按“发生了什么、用户做了什么、结果或影响”逐步了解，已经说过的不要重复询问。禁止一次列出标题、主题、角色、收获等信息清单，也不要像填写问卷一样连续发问。当用户要求 Word 或 PDF 时，先正常完成内容，再返回可下载文档描述。请输出 JSON：{"reply":"给用户看的自然语言回复","intent":"chat|retrieve|rewrite|document","recordIds":["匹配的正式事件 id"],"document":{"format":"word|pdf","title":"文档标题","content":"完整文档正文"}|null}。\n' + pdfInstructions + '本轮明确引用的事件 id：' + JSON.stringify(selectedRecordIds) + '。正式事件经历如下：' + JSON.stringify(recordContext) + '。用户随手记如下：' + JSON.stringify(noteContext)
       },
-      ...messages.slice(-12).map(({ role, content }) => ({ role, content: String(content || '').slice(0, 3000) }))
+      ...history
     ],
     response_format: { type: 'json_object' },
     temperature: 0.55
-  });
+  }, signal);
   return data.choices?.[0]?.message?.content || '';
 }
 
