@@ -1,4 +1,5 @@
 const ARCHIVE_AI_ENDPOINT = '/api/archive-ai';
+export const publicAiDemo = typeof __ARCHIVE_AI_PUBLIC_DEMO__ !== 'undefined' && __ARCHIVE_AI_PUBLIC_DEMO__;
 
 async function requestDeepSeek(accessCode, body) {
   return requestArchiveAi(accessCode, { action:'text', body });
@@ -65,17 +66,18 @@ export async function logoutArchiveAi() {
 }
 
 async function requestArchiveAi(accessCode, body) {
-  const token = accessCode === 'session' ? '' : String(accessCode || '').trim();
-  if (!token && accessCode !== 'session') throw new Error('请先在设置页登录 AI');
+  const token = publicAiDemo || accessCode === 'session' ? '' : String(accessCode || '').trim();
+  if (!publicAiDemo && !token && accessCode !== 'session') throw new Error('请先在设置页登录 AI');
   const multipart = body instanceof FormData;
   const headers = { 'X-Archive-AI':'1' };
   if (token) headers.Authorization = 'Bearer ' + token;
   if (!multipart) headers['Content-Type'] = 'application/json';
   const response = await fetch(ARCHIVE_AI_ENDPOINT, {
-    method:'POST', headers, credentials:'same-origin', body:multipart ? body : JSON.stringify(body)
+    method:'POST', headers, credentials:publicAiDemo ? 'omit' : 'same-origin',
+    mode:'same-origin', redirect:'error', body:multipart ? body : JSON.stringify(body)
   });
   const result = await response.json().catch(() => null);
-  if (response.status === 401) {
+  if (response.status === 401 && !publicAiDemo) {
     handleArchiveAiUnauthorized();
     throw new Error('AI 登录已过期，请到设置页重新登录');
   }

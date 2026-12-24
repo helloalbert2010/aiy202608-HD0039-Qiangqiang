@@ -62,16 +62,107 @@ function glmFixture(overrides = {}) {
   return { calls, logs, handler };
 }
 
-function multipartRequest(action, name = 'recording.wav') {
+function multipartRequest(action, name = 'recording.wav', headers = { Authorization:'Bearer ' + testAccessCode }) {
   const form = new FormData();
   form.append('action', action);
   form.append('file', new Blob(['mock file']), name);
   return new Request('https://example.test/api/archive-ai', {
     method:'POST',
-    headers:{ Authorization:'Bearer ' + testAccessCode },
+    headers,
     body:form
   });
 }
+
+const publicDemoEnv = {
+  ARCHIVE_AI_PUBLIC_DEMO:'true',
+  DEEPSEEK_API_KEY:testProviderKey,
+  GLM_API_KEY:'mock-glm-authorization-never-valid'
+};
+const publicHeaders = { Origin:'https://example.test', 'X-Archive-AI':'1' };
+
+function publicRequest(body, headers = publicHeaders) {
+  return request(body, { code:'', headers });
+}
+
+test('public demo accepts same-origin text and vision without login, even with a stale cookie', async () => {
+  const { handler, calls, logs } = fixture({ env:publicDemoEnv });
+  const text = await handler(publicRequest());
+  assert.equal(text.status, 200);
+  assert.deepEqual(await text.json(), { choices:[{ message:{ content:'模拟模型回答' } }] });
+  const vision = await handler(publicRequest({
+    action:'vision',
+    body:{ messages:[{ role:'user', content:[
+      { type:'text', text:'描述图片' },
+      { type:'image_url', image_url:{ url:'data:image/png;base64,AA==' } }
+    ] }] }
+  }, { ...publicHeaders, 'Sec-Fetch-Site':'same-origin' }));
+  assert.equal(vision.status, 200);
+  const returning = await handler(publicRequest(undefined, { ...publicHeaders, Cookie:'archive_ai_session=expired' }));
+  assert.equal(returning.status, 200);
+  assert.deepEqual(logs.map((event) => event.action), ['text', 'vision', 'text']);
+  assert.equal(calls[0][1].headers.Authorization, 'Bearer ' + testProviderKey);
+  assert.equal(calls[1][1].headers.Authorization, 'Bearer ' + publicDemoEnv.GLM_API_KEY);
+});
+
+test('public demo accepts same-origin audio and documents without login', async () => {
+  const { handler, logs } = glmFixture({
+    env:publicDemoEnv,
+    fetchUpstream:async (url, options) => {
+      if (url.endsWith('/audio/transcriptions')) return Response.json({ text:'转写文字' });
+      if (url.endsWith('/files')) return Response.json({ id:'file-demo' });
+      if (url.endsWith('/files/file-demo/content')) return Response.json({ text:'文档正文' });
+      if (options.method === 'DELETE') return new Response(null, { status:204 });
+      throw new Error('unexpected upstream URL');
+    }
+  });
+  const audio = await handler(multipartRequest('transcription', 'note.wav', publicHeaders));
+  assert.equal(audio.status, 200);
+  assert.deepEqual(await audio.json(), { text:'转写文字' });
+  const document = await handler(multipartRequest('document', 'activity.pdf', publicHeaders));
+  assert.equal(document.status, 200);
+  assert.deepEqual(await document.json(), { text:'文档正文' });
+  assert.deepEqual(logs.map((event) => event.action), ['transcription', 'document']);
+});
+
+test('public demo requires a matching origin and marker for JSON and multipart requests', async () => {
+  const { handler, calls } = fixture({ env:publicDemoEnv });
+  for (const headers of [
+    { 'X-Archive-AI':'1' },
+    { Origin:publicHeaders.Origin },
+    { ...publicHeaders, Origin:'https://other.test' },
+    { ...publicHeaders, 'Sec-Fetch-Site':'cross-site' }
+  ]) {
+    assert.equal((await handler(publicRequest(undefined, headers))).status, 403);
+    assert.equal((await handler(multipartRequest('transcription', 'note.wav', headers))).status, 403);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('public demo preserves input validation and the six-call model limit before contacting providers', async () => {
+  const { handler, calls } = fixture({ env:publicDemoEnv, now:() => Date.UTC(2026, 11, 15) });
+  assert.equal((await handler(publicRequest({ messages:[] }))).status, 400);
+  assert.equal(calls.length, 0);
+  for (let count = 0; count < 6; count++) {
+    assert.equal((await handler(publicRequest())).status, 200);
+  }
+  const limited = await handler(multipartRequest('document', 'activity.pdf', publicHeaders));
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('retry-after'), '60');
+  assert.equal((await handler(publicRequest())).status, 429);
+  assert.equal(calls.length, 6);
+});
+
+test('same-origin headers alone do not enable public access when the demo flag is absent or false', async () => {
+  for (const flags of [{}, { ARCHIVE_AI_PUBLIC_DEMO:'false' }]) {
+    const { handler, calls } = fixture({
+      env:{ ARCHIVE_AI_ACCESS_CODE:testAccessCode, DEEPSEEK_API_KEY:testProviderKey, ...flags }
+    });
+    assert.equal((await handler(publicRequest())).status, 401);
+    assert.equal((await handler(multipartRequest('transcription', 'note.wav', publicHeaders))).status, 401);
+    assert.equal(calls.length, 0);
+    assert.equal((await handler(request())).status, 200);
+  }
+});
 
 test('requires the access code before inspecting the paid upstream key', async () => {
   const { handler, calls } = fixture({ env:{ ARCHIVE_AI_ACCESS_CODE:testAccessCode } });
@@ -328,6 +419,7 @@ test('allows 21 transcription segments and 6 regular requests per minute, with 6
   const unified = createArchiveAiHandler({
     env:{ ARCHIVE_AI_ACCESS_CODE:testAccessCode, DEEPSEEK_API_KEY:testProviderKey, GLM_API_KEY:'mock-glm-authorization-never-valid' },
     now:() => time,
+    log:() => {},
     fetchUpstream:async (...args) => { calls.push(args); return Response.json({ choices:[{ message:{ content:'ok' } }], text:'ok' }); }
   });
   for (let index = 0; index < 21; index++) assert.equal((await unified(multipartRequest('transcription'))).status, 200);
@@ -378,6 +470,7 @@ test('supports an HttpOnly 30-day cookie session while preserving bearer compati
   const handler = createArchiveAiHandler({
     env:{ ARCHIVE_AI_ACCESS_CODE:testAccessCode, DEEPSEEK_API_KEY:testProviderKey, GLM_API_KEY:'mock-glm-authorization-never-valid' },
     now:() => time,
+    log:() => {},
     fetchUpstream:async (...args) => { calls.push(args); return Response.json({ choices:[{ message:{ content:'cookie model' } }] }); }
   });
   const login = await handler(jsonCookieRequest('login'));
