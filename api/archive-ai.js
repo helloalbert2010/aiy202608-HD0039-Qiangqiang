@@ -41,6 +41,15 @@ function json(body, status, extraHeaders = {}) {
   return Response.json(body, { status, headers:{ ...extraHeaders, 'Cache-Control':'no-store' } });
 }
 
+// Restrict browser use to the demo site. These headers are not an identity
+// check, so anonymous traffic must pass the same cost and input limits.
+function isDemoRequest(request) {
+  const site = request.headers.get('sec-fetch-site');
+  return request.headers.get('x-archive-ai') === '1' &&
+    request.headers.get('origin') === new URL(request.url).origin &&
+    (!site || site === 'same-origin');
+}
+
 function isAuthorized(request, expectedCode) {
   const match = /^Bearer ([!-~]{32,128})$/i.exec(request.headers.get('authorization') ?? '');
   if (!match) return false;
@@ -275,14 +284,15 @@ export function createArchiveAiHandler({
   const checkLimit = createRateLimiter();
   return async function handleArchiveAi(request) {
     if (request.method !== 'POST') return json({ message:'此接口仅接受 POST 请求' }, 405, { Allow:'POST' });
+    const publicDemo = env.ARCHIVE_AI_PUBLIC_DEMO === 'true';
     const accessCode = env.ARCHIVE_AI_ACCESS_CODE || '';
-    if (!/^[!-~]{32,128}$/.test(accessCode)) return json({ message:'线上 AI 服务尚未配置' }, 503);
-    const bearerAuthorized = isAuthorized(request, accessCode);
-    const sessionAuthorized = hasValidSession(request, accessCode, now());
-    const sessionHeader = request.headers.get('x-archive-ai') === '1';
-    const hasSessionCookie = parseCookies(request.headers.get('cookie')).has(SESSION_COOKIE);
-    if (hasSessionCookie && !sessionHeader) return json({ message:'AI 访问码无效' }, 401);
-    if (!bearerAuthorized && !sessionAuthorized && !sessionHeader) return json({ message:'AI 访问码无效' }, 401);
+    if (publicDemo && !isDemoRequest(request)) return json({ message:'请从站内使用 AI 功能' }, 403);
+    if (!publicDemo && !/^[!-~]{32,128}$/.test(accessCode)) return json({ message:'线上 AI 服务尚未配置' }, 503);
+    const bearerAuthorized = !publicDemo && isAuthorized(request, accessCode);
+    const authorized = publicDemo || bearerAuthorized || hasValidSession(request, accessCode, now());
+    const canLogout = request.headers.get('x-archive-ai') === '1' &&
+      /^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '');
+    if (!authorized && !canLogout) return json({ message:'AI 访问码无效' }, 401);
     if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '') &&
         !/^multipart\/form-data(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '')) {
       return json({ message:'请求格式不受支持' }, 415);
@@ -297,31 +307,26 @@ export function createArchiveAiHandler({
         const form = await new Request(request.url, { method:'POST', headers:{ 'Content-Type':contentType }, body:bytes }).formData();
         action = form.get('action');
         if (action !== 'transcription' && action !== 'document') throw abortError(400, '请求类型无效');
-        if (!bearerAuthorized && !sessionAuthorized) throw abortError(401, 'AI 访问码无效');
         data = parseFile(form, action);
         model = action === 'transcription' ? (env.GLM_TRANSCRIPTION_MODEL || DEFAULT_GLM_TRANSCRIPTION_MODEL) : 'glm-file-extract';
         key = env.GLM_API_KEY?.trim();
         if (!key) throw abortError(503, '此模型服务尚未配置');
-        const bodyBytes = Number(data.size);
-        if (!Number.isFinite(bodyBytes) || bodyBytes > MAX_FILE_BYTES) throw abortError(413, '文件超过上传大小限制');
-        checkLimit(now(), action === 'transcription' ? 'transcription' : 'model');
       } else {
-        const { value:body, bytes } = await readJson(request, MAX_VISION_JSON_BODY_BYTES, AbortSignal.timeout(BODY_TIMEOUT_MS), true);
+        const { value:body, bytes } = await readJson(request, authorized ? MAX_VISION_JSON_BODY_BYTES : 1024, AbortSignal.timeout(BODY_TIMEOUT_MS), true);
         if ((body?.action || 'text') === 'text' && bytes > MAX_TEXT_JSON_BODY_BYTES) throw abortError(413, '请求正文超过大小限制');
         action = body?.action || 'text';
-        if (action === 'login') {
+        if (!publicDemo && action === 'login') {
           if (!bearerAuthorized) throw abortError(401, 'AI 访问码无效');
           const expiresAt = now() + SESSION_TTL_MS;
           return json({ expiresAt }, 200, sessionHeaders(expiresAt, accessCode));
         }
         if (action === 'logout') return json({ ok:true }, 200, clearSessionHeaders());
-        if (!bearerAuthorized && !sessionAuthorized) throw abortError(401, 'AI 访问码无效');
-        if (!env.DEEPSEEK_API_KEY?.trim() && !env.GLM_API_KEY?.trim()) return json({ message:'线上 AI 服务尚未配置' }, 503);
+        if (!authorized) throw abortError(401, 'AI 访问码无效');
         ({ action, model, data } = prepareJsonRequest(body?.action || 'text', body, env));
         key = action === 'text' ? env.DEEPSEEK_API_KEY?.trim() : env.GLM_API_KEY?.trim();
         if (!key) throw abortError(503, '此模型服务尚未配置');
-        checkLimit(now(), 'model');
       }
+      checkLimit(now(), action === 'transcription' ? 'transcription' : 'model');
       const vercelId = request.headers.get('x-vercel-id') ?? '';
       call = { requestId:randomUUID(), startedAt:now(), action, model,
         vercelId:/^(?:[a-z]{3}\d::){1,2}[a-z0-9]{1,12}-\d{13}-[a-f0-9]{12}$/i.test(vercelId) ? vercelId : undefined };

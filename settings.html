@@ -10,8 +10,15 @@
   </head>
   <body data-page="settings">
     <div class="app-shell"><aside class="sidebar" id="sidebar"></aside><div class="content"><header class="topbar" id="topbar"></header><main class="main">
-      <div class="section-head"><div><div class="eyebrow">WORKSPACE</div><h1 class="page-title">设置</h1><p class="page-subtitle">连接模型、管理自定义分类，让记录流程更顺手。</p></div></div>
-      <div class="settings-grid"><section class="settings-panel"><h2>模型与访问码</h2><p>填写站点 AI 访问码即可使用文字、图片、文件和语音功能。</p><form id="settings-form"><div class="field"><label class="api-label" for="archive-ai-access-code">站点 AI 访问码</label><input id="archive-ai-access-code" type="password" placeholder="输入站点 AI 访问码" maxlength="128" autocomplete="off" /><p class="api-help">登录后由安全 Cookie 保持 30 天，访问码和供应商 Key 不会保存到网页本地。</p></div><p class="api-help">文字分析、图片、文件和语音均由 Vercel 服务端代理，供应商 Key 不会保存在浏览器中。</p><div class="api-status" id="api-status"><span></span><span class="api-status-text">尚未连接真实模型，当前使用本地演示分析</span></div><div class="save-bar"><button class="btn btn-primary" type="submit">登录 AI</button><button class="btn btn-secondary" id="logout-ai" type="button" hidden>退出登录</button></div></form></section><aside class="settings-panel"><h2>自定义分类</h2><p>创建你自己的分类，之后可以在记录页面直接选择。</p><form id="category-form"><div class="field"><label class="api-label" for="custom-category">新分类名称</label><div class="input-with-action"><input id="custom-category" type="text" placeholder="例如：公益倡议" /><button class="input-action" type="submit">添加</button></div></div></form><div class="custom-category-list" id="custom-category-list"></div></aside></div>
+      <div class="section-head"><div><div class="eyebrow">WORKSPACE</div><h1 class="page-title">设置</h1><p class="page-subtitle">查看 AI 服务，管理记录分类。</p></div></div>
+      <div class="settings-grid">
+        <section class="settings-panel" id="ai-settings">
+          <h2>AI 服务</h2>
+          <div class="api-status" id="api-status" role="status"><span></span><span class="api-status-text">正在读取 AI 设置…</span></div>
+          <p>DeepSeek 负责对话和整理经历，GLM 负责图片识别、语音转写和文档提取。</p>
+          <p>这是共享演示空间。请使用脱敏示例，避免上传真实个人资料。</p>
+        </section>
+        <aside class="settings-panel"><h2>自定义分类</h2><p>创建你自己的分类，之后可以在记录页面直接选择。</p><form id="category-form"><div class="field"><label class="api-label" for="custom-category">新分类名称</label><div class="input-with-action"><input id="custom-category" type="text" placeholder="例如：公益倡议" /><button class="input-action" type="submit">添加</button></div></div></form><div class="custom-category-list" id="custom-category-list"></div></aside></div>
     </main></div></div>
     <div id="global-modals"></div><div class="toast" id="toast"></div><script type="module" src="/app.js"></script>
   </body>

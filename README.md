@@ -38,7 +38,7 @@
 - 产品说明：[docs/MyArchive-product-overview.md](docs/MyArchive-product-overview.md)
 - 测试证据：[docs/test-evidence.md](docs/test-evidence.md)
 
-在线版是无登录共享演示环境。请只使用脱敏测试数据，不要输入姓名、联系方式、证件、健康信息、账号密码或未公开申请材料。
+在线版是无登录共享演示环境。评委可直接体验 AI 整理、对话、图片识别和语音转写。请只使用脱敏测试数据，不要输入姓名、联系方式、证件、健康信息、账号密码或未公开申请材料。
 
 ## Android 安装包
 
@@ -163,9 +163,12 @@ npm run verify:mobile-api  # 对正在运行的 8787 API 执行真实云端合�
 | `sessionStorage` | `ji-chat-v2` | 当前会话聊天记录 |
 | IndexedDB | `ji-media-v1` / `uploads` | 旧附件迁移来源和共享接口不可用时的兜底 |
 
-Web 端的文字、图片和语音 AI 通过 Vercel 的 `/api/archive-ai` 调用。在 Vercel 的 Production 环境配置 Secret 类型的 `DEEPSEEK_API_KEY`、`GLM_API_KEY` 和 `ARCHIVE_AI_ACCESS_CODE` 后重新部署。访问码使用独立随机生成的 32 至 128 个 ASCII 可见字符，使用者在站点「设置」页登录一次即可由 HttpOnly Cookie 保持 30 天。旧的 `VITE_DEEPSEEK_API_KEY` 和 `VITE_GLM_API_KEY` 应从 Vercel 环境变量移除。
+Web 端的 AI 请求通过 Vercel 的 `/api/archive-ai` 转发。将 `DEEPSEEK_API_KEY` 和 `GLM_API_KEY` 配置为 Vercel 服务端 Secret，禁止加 `VITE_` 前缀。
 
-代理在转发前检查访问码、限制输入与模型输出，并在每个函数实例内限制请求频率。实例限流会随扩容和重启重置。全站费用可在供应商控制台查看。图片、文档和语音也通过同一条 Vercel 代理，使用服务端的 `GLM_API_KEY`。旧 Android 安装包需要升级才能使用这条代理。
+- 公开体验时在 Vercel Production 设置 `ARCHIVE_AI_PUBLIC_DEMO=true` 并重新部署。访客无需登录，浏览器不发送访问码或会话 Cookie。只有主动使用 AI 功能才会调用供应商。网页只接收一个表示演示模式的布尔值。
+- 要恢复访问码模式，配置好独立随机生成的 32 至 128 位 ASCII 可见字符 `ARCHIVE_AI_ACCESS_CODE` Secret，将开关设为 `false` 或移除并重新部署。使用者在设置页登录后，HttpOnly Cookie 有效期为 30 天。
+- 演示模式要求同源浏览器请求。来源检查只能限制跨站网页调用，仍需保留两家供应商的消费上限。每个函数实例每分钟允许 6 次普通请求及 21 段转写，每个 UTC 日合计 60 次。多实例和重启会影响计数。
+- 聊天会附带部分共享经历和随手记。文档只在勾选提取正文后发给 GLM，未勾选时摘要仅使用文件名。旧 Android 安装包需要升级才能使用这条代理。
 
 ## Supabase 数据库准备
 
@@ -187,7 +190,7 @@ Web 端的文字、图片和语音 AI 通过 Vercel 的 `/api/archive-ai` 调用
 
 ## 后续计划
 
-- 先将模型调用迁移到受控服务端代理，避免在公开客户端中暴露供应商 Key。
+- 将旧 Android 端的模型调用迁移至服务端代理。
 - 增加身份认证和用户级数据隔离，再把共享演示数据库用于真实个人资料。
 - 完成三次连续核心 Demo、手机实机联调和离线/录屏备份。
 - 继续补齐人工核对、隐私提示、导出备份和依赖失败状态。

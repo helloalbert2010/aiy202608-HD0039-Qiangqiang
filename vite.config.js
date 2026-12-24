@@ -226,6 +226,8 @@ function archiveStoragePlugin() {
 }
 
 export default defineConfig({
+  // Only expose the mode switch, never the API keys or private access code.
+  define: { __ARCHIVE_AI_PUBLIC_DEMO__: JSON.stringify(process.env.ARCHIVE_AI_PUBLIC_DEMO === 'true') },
   plugins: [cleanPageUrlsPlugin(), archiveStoragePlugin()],
   server: { host: '127.0.0.1' },
   preview: { host: '127.0.0.1' },

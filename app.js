@@ -1,4 +1,4 @@
-import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, extractDocumentWithGlm, loginArchiveAi, logoutArchiveAi, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
+import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, extractDocumentWithGlm, loginArchiveAi, logoutArchiveAi, publicAiDemo, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
 import {
   applyCloudCollectionPatch,
   isCloudConfigured,
@@ -286,7 +286,7 @@ function getAiAccessCode() {
   return sessionStorage.getItem(AI_ACCESS_KEY) || '';
 }
 function getAiKeys() {
-  var auth = getAiAccessCode();
+  var auth = publicAiDemo || getAiAccessCode();
   return { deepseek:auth, glm:auth };
 }
 function saveSettings(settings) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -480,7 +480,7 @@ function setupNoteVoice(button, status, target) {
       recorder.onstop = async function () {
         clearInterval(clock); clearTimeout(limitTimer); activeStream.getTracks().forEach(function (track) { track.stop(); }); stream = null; button.classList.remove('recording'); button.setAttribute('aria-label', '语音转文字'); button.setAttribute('aria-pressed', 'false'); transcribing = true; button.disabled = true;
         var aiKeys = getAiKeys();
-        if (!aiKeys.glm) { status.textContent = '请先在设置中填写站点 AI 访问码'; showToast('录音已完成，配置站点 AI 访问码 后可转成文字'); transcribing = false; button.disabled = false; return; }
+        if (!aiKeys.glm) { status.textContent = '请先在设置中填写站点 AI 访问码'; showToast('录音已完成，配置站点 AI 访问码后可转成文字'); transcribing = false; button.disabled = false; return; }
         try {
           status.textContent = '正在转成文字…';
           var blob = new Blob(activeChunks, { type:activeRecorder.mimeType || 'audio/webm' });
@@ -554,7 +554,7 @@ function initRecord() {
   documentInput.addEventListener('change', function () {
     fileList(documentInput, documentList);
     extractOption.checked = false;
-    documentConsent.hidden = !documentInput.files.length || !getAiAccessCode();
+    documentConsent.hidden = !documentInput.files.length || !getAiKeys().glm;
   });
   photoInput.addEventListener('change', function () { fileList(photoInput, document.getElementById('photo-list')); });
   document.getElementById('add-category').addEventListener('click', async function () { var name = window.prompt('创建一个新的活动分类'); if (name && name.trim()) { var settings = getSettings(); settings.categories = (settings.categories || []).concat(name.trim()).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(settings); fillCategories(category); category.value = name.trim(); showToast('已添加自定义分类'); } catch (error) { showToast(error.message); } } });
@@ -565,7 +565,7 @@ function initRecord() {
     try {
       var stream = await navigator.mediaDevices.getUserMedia({ audio:true }); voiceChunks = []; recorder = new MediaRecorder(stream); var startedAt = Date.now();
       recorder.ondataavailable = function (event) { if (event.data.size) voiceChunks.push(event.data); };
-      recorder.onstop = async function () { clearTimeout(voiceLimitTimer); clearInterval(voiceClock); stream.getTracks().forEach(function (track) { track.stop(); }); voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceButton.setAttribute('aria-label', '开始录音'); var aiKeys = getAiKeys(); if (!aiKeys.glm) { voiceStatus.textContent = '录音已完成 · 请先在设置中填入站点 AI 访问码 以识别'; return; } try { voiceStatus.textContent = '正在转换录音…'; var blob = new Blob(voiceChunks, { type:recorder.mimeType || 'audio/webm' }); var wavBlob = await audioBlobToWav(blob); var transcript = await transcribeAudioSequentially(aiKeys.glm, wavBlob, { onProgress:function (index, total) { voiceStatus.textContent = total > 1 ? '正在按顺序识别第 ' + index + ' / ' + total + ' 段…' : '正在识别录音…'; } }); descriptionBox.value = [descriptionBox.value, transcript].filter(Boolean).join('\n'); voiceStatus.textContent = '识别完成 · 已按原顺序加入文字'; descriptionBox.dispatchEvent(new Event('blur')); } catch (error) { voiceStatus.textContent = '识别失败：' + error.message; } };
+      recorder.onstop = async function () { clearTimeout(voiceLimitTimer); clearInterval(voiceClock); stream.getTracks().forEach(function (track) { track.stop(); }); voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceButton.setAttribute('aria-label', '开始录音'); var aiKeys = getAiKeys(); if (!aiKeys.glm) { voiceStatus.textContent = '录音已完成 · 请先在设置中填入站点 AI 访问码以识别'; return; } try { voiceStatus.textContent = '正在转换录音…'; var blob = new Blob(voiceChunks, { type:recorder.mimeType || 'audio/webm' }); var wavBlob = await audioBlobToWav(blob); var transcript = await transcribeAudioSequentially(aiKeys.glm, wavBlob, { onProgress:function (index, total) { voiceStatus.textContent = total > 1 ? '正在按顺序识别第 ' + index + ' / ' + total + ' 段…' : '正在识别录音…'; } }); descriptionBox.value = [descriptionBox.value, transcript].filter(Boolean).join('\n'); voiceStatus.textContent = '识别完成 · 已按原顺序加入文字'; descriptionBox.dispatchEvent(new Event('blur')); } catch (error) { voiceStatus.textContent = '识别失败：' + error.message; } };
       recorder.start(1000); voiceButton.classList.add('recording'); captureField.classList.add('is-recording'); voiceLabel.textContent = '停止并识别'; voiceButton.setAttribute('aria-label', '停止录音并识别'); voiceStatus.textContent = '正在录音 · 00:00 / 10:00'; voiceClock = setInterval(function () { var seconds = Math.floor((Date.now() - startedAt) / 1000); var min = String(Math.floor(seconds / 60)).padStart(2,'0'); var sec = String(seconds % 60).padStart(2,'0'); voiceStatus.textContent = '正在录音 · ' + min + ':' + sec + ' / 10:00'; }, 1000); voiceLimitTimer = setTimeout(function () { if (recorder.state === 'recording') recorder.stop(); }, 600000);
     } catch (error) { voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceStatus.textContent = '无法使用麦克风，请检查浏览器权限'; }
   });
@@ -999,7 +999,20 @@ function initDetail() {
 async function updateAttachments(recordId, field, uploads) { if (!uploads.length) return; var stored = await Promise.all(uploads.map(storeMedia)); var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); records[index][field] = (records[index][field] || []).concat(stored); await saveRecords(records); showToast('附件已加入记录'); setTimeout(function () { location.reload(); }, 350); }
 async function removeAttachment(recordId, field, attachmentIndex) { var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); var removed = records[index][field][attachmentIndex]; if (removed && typeof removed === 'object') await deleteMedia(removed.id); records[index][field].splice(attachmentIndex, 1); await saveRecords(records); showToast('附件已删除'); setTimeout(function () { location.reload(); }, 350); }
 
-function initSettings() {
+function initPrivateAiSettings() {
+  document.getElementById('ai-settings').insertAdjacentHTML('beforeend', `
+    <form id="settings-form">
+      <div class="field">
+        <label class="api-label" for="archive-ai-access-code">站点 AI 访问码</label>
+        <input id="archive-ai-access-code" type="password" placeholder="输入站点 AI 访问码" maxlength="128" autocomplete="off" />
+        <p class="api-help">登录状态会在此浏览器中保留 30 天。</p>
+      </div>
+      <div class="save-bar">
+        <button class="btn btn-primary" type="submit">登录 AI</button>
+        <button class="btn btn-secondary" id="logout-ai" type="button" hidden>退出登录</button>
+      </div>
+    </form>
+  `);
   var accessInput = document.getElementById('archive-ai-access-code');
   var saveButton = document.querySelector('#settings-form button[type="submit"]');
   var logoutButton = document.getElementById('logout-ai');
@@ -1012,7 +1025,6 @@ function initSettings() {
     logoutButton.hidden = !authenticated;
     updateApiStatus();
   }
-  updateCategoryList();
   syncAuthUi();
   document.getElementById('settings-form').addEventListener('submit', async function (event) {
     event.preventDefault();
@@ -1040,6 +1052,15 @@ function initSettings() {
     if (event.key === AI_AUTH_EXPIRY_KEY) syncAuthUi();
   });
   window.addEventListener('pageshow', syncAuthUi);
+}
+function initSettings() {
+  if (publicAiDemo) {
+    document.getElementById('api-status').classList.add('ready');
+    document.querySelector('#api-status .api-status-text').textContent = '已开放体验，无需登录';
+  } else {
+    initPrivateAiSettings();
+  }
+  updateCategoryList();
   document.getElementById('category-form').addEventListener('submit', async function (e) { e.preventDefault(); var input = document.getElementById('custom-category'); var value = input.value.trim(); if (!value) return; var next = getSettings(); next.categories = (next.categories || []).concat(value).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(next); input.value = ''; updateCategoryList(); showToast('自定义分类已添加'); } catch (error) { showToast(error.message); } });
 }
 function updateApiStatus() {
@@ -1060,6 +1081,10 @@ function renderIcons() {
 }
 
 async function init() {
+  if (publicAiDemo) {
+    sessionStorage.removeItem(AI_ACCESS_KEY);
+    localStorage.removeItem(AI_AUTH_EXPIRY_KEY);
+  }
   var storageStatus = await syncArchiveFromProject();
   if (storageStatus.ready) await migrateClusteredNotes();
   initShell();
