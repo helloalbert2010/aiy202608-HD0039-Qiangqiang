@@ -278,15 +278,16 @@ const AI_AUTH_EXPIRY_KEY = 'ji-ai-auth-expiry-v1';
 
 function getAiAccessCode() {
   var expiry = Number(localStorage.getItem(AI_AUTH_EXPIRY_KEY));
-  if (Number.isFinite(expiry) && expiry > Date.now()) return 'session';
+  if (Number.isFinite(expiry) && expiry > Date.now()) {
+    sessionStorage.removeItem(AI_ACCESS_KEY);
+    return 'session';
+  }
   if (localStorage.getItem(AI_AUTH_EXPIRY_KEY)) localStorage.removeItem(AI_AUTH_EXPIRY_KEY);
   return sessionStorage.getItem(AI_ACCESS_KEY) || '';
 }
 function getAiKeys() {
-  return {
-    deepseek:getAiAccessCode(),
-    glm:getAiAccessCode()
-  };
+  var auth = getAiAccessCode();
+  return { deepseek:auth, glm:auth };
 }
 function saveSettings(settings) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
 async function saveCustomCategories(settings) {
@@ -1006,9 +1007,7 @@ function initSettings() {
     var token = getAiAccessCode();
     var authenticated = token === 'session';
     accessInput.value = authenticated ? '' : token;
-    accessInput.hidden = authenticated;
-    accessInput.previousElementSibling.hidden = authenticated;
-    if (accessInput.nextElementSibling) accessInput.nextElementSibling.hidden = authenticated;
+    accessInput.closest('.field').hidden = authenticated;
     saveButton.hidden = authenticated;
     logoutButton.hidden = !authenticated;
     updateApiStatus();
@@ -1018,11 +1017,13 @@ function initSettings() {
   document.getElementById('settings-form').addEventListener('submit', async function (event) {
     event.preventDefault();
     var code = accessInput.value.trim();
+    saveButton.disabled = true;
     try {
       await loginArchiveAi(code);
       syncAuthUi();
-      showToast('AI 已登录，访问码不会保存在浏览器');
+      showToast('已在这台设备上启用 AI');
     } catch (error) { showToast(error.message); }
+    finally { saveButton.disabled = false; }
   });
   logoutButton.addEventListener('click', async function () {
     logoutButton.disabled = true;
@@ -1031,13 +1032,14 @@ function initSettings() {
       syncAuthUi();
       showToast('AI 已退出登录');
     } catch (error) {
-      localStorage.removeItem(AI_AUTH_EXPIRY_KEY);
-      sessionStorage.removeItem(AI_ACCESS_KEY);
-      syncAuthUi();
-      showToast(error.message);
+      showToast('未能退出 AI，请检查网络后重试');
     } finally { logoutButton.disabled = false; }
   });
   window.addEventListener('archive-ai-auth-expired', syncAuthUi);
+  window.addEventListener('storage', function (event) {
+    if (event.key === AI_AUTH_EXPIRY_KEY) syncAuthUi();
+  });
+  window.addEventListener('pageshow', syncAuthUi);
   document.getElementById('category-form').addEventListener('submit', async function (e) { e.preventDefault(); var input = document.getElementById('custom-category'); var value = input.value.trim(); if (!value) return; var next = getSettings(); next.categories = (next.categories || []).concat(value).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(next); input.value = ''; updateCategoryList(); showToast('自定义分类已添加'); } catch (error) { showToast(error.message); } });
 }
 function updateApiStatus() {
@@ -1045,8 +1047,8 @@ function updateApiStatus() {
   var ready = getAiAccessCode() === 'session';
   status.classList.toggle('ready', ready);
   status.querySelector('.api-status-text').textContent = ready
-    ? 'AI 已登录，DeepSeek 和 GLM 使用服务端密钥'
-    : '输入站点 AI 访问码后登录';
+    ? '已启用 DeepSeek 和 GLM，登录有效期至 ' + new Date(Number(localStorage.getItem(AI_AUTH_EXPIRY_KEY))).toLocaleDateString('zh-CN')
+    : '登录后可使用 DeepSeek 和 GLM';
 }
 function updateCategoryList() { var list = document.getElementById('custom-category-list'); if (list) list.innerHTML = (getSettings().categories || []).map(function (c) { return '<span class="custom-category">' + esc(c) + '</span>'; }).join('') || '<span class="help-text">还没有自定义分类</span>'; }
 
