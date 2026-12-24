@@ -1,17 +1,7 @@
 const ARCHIVE_AI_ENDPOINT = '/api/archive-ai';
 
 async function requestDeepSeek(accessCode, body) {
-  if (!accessCode) throw new Error('请先在设置页输入站点 AI 访问码');
-  const response = await fetch(ARCHIVE_AI_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + accessCode },
-    body: JSON.stringify(body)
-  });
-  const result = await response.json().catch(() => null);
-  if (!response.ok || !result) {
-    throw new Error(result?.message || result?.error || '站点 AI 服务暂不可用');
-  }
-  return result;
+  return requestArchiveAi(accessCode, { action:'text', body });
 }
 
 function boundedContext(items, budget, project) {
@@ -25,24 +15,72 @@ function boundedContext(items, budget, project) {
   }
   return selected;
 }
-const GLM_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
-const GLM_TRANSCRIPTION_ENDPOINT = 'https://open.bigmodel.cn/api/paas/v4/audio/transcriptions';
-
-async function requestJson(url, apiKey, body) {
-  if (!apiKey) throw new Error('缺少 API Key');
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: 'Bearer ' + apiKey
-    },
-    body: JSON.stringify(body)
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error('模型请求失败（' + response.status + '）：' + detail.slice(0, 240));
+function clearArchiveAiAuth() {
+  localStorage.removeItem('ji-ai-auth-expiry-v1');
+  sessionStorage.removeItem('ji-ai-access-code-v1');
+  try {
+    const settings = JSON.parse(localStorage.getItem('ji-settings-v1') || '{}');
+    delete settings.deepseek;
+    delete settings.glm;
+    localStorage.setItem('ji-settings-v1', JSON.stringify(settings));
+  } catch {
+    localStorage.removeItem('ji-settings-v1');
   }
-  return response.json();
+}
+
+function handleArchiveAiUnauthorized() {
+  clearArchiveAiAuth();
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('archive-ai-auth-expired'));
+}
+
+export async function loginArchiveAi(accessCode) {
+  const code = String(accessCode || '').trim();
+  if (!/^[!-~]{32,128}$/.test(code)) throw new Error('请输入站点 AI 访问码');
+  const response = await fetch(ARCHIVE_AI_ENDPOINT, {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'Authorization':'Bearer ' + code, 'X-Archive-AI':'1' },
+    credentials:'same-origin',
+    body:JSON.stringify({ action:'login' })
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !Number.isFinite(result?.expiresAt) || result.expiresAt <= Date.now()) {
+    throw new Error(result?.message || '站点 AI 登录失败');
+  }
+  localStorage.setItem('ji-ai-auth-expiry-v1', String(Math.floor(result.expiresAt)));
+  sessionStorage.removeItem('ji-ai-access-code-v1');
+  return result;
+}
+
+export async function logoutArchiveAi() {
+  const response = await fetch(ARCHIVE_AI_ENDPOINT, {
+    method:'POST',
+    headers:{ 'Content-Type':'application/json', 'X-Archive-AI':'1' },
+    credentials:'same-origin',
+    body:JSON.stringify({ action:'logout' })
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(result?.message || '站点 AI 退出失败');
+  clearArchiveAiAuth();
+  return result;
+}
+
+async function requestArchiveAi(accessCode, body) {
+  const token = accessCode === 'session' ? '' : String(accessCode || '').trim();
+  if (!token && accessCode !== 'session') throw new Error('请先在设置页登录 AI');
+  const multipart = body instanceof FormData;
+  const headers = { 'X-Archive-AI':'1' };
+  if (token) headers.Authorization = 'Bearer ' + token;
+  if (!multipart) headers['Content-Type'] = 'application/json';
+  const response = await fetch(ARCHIVE_AI_ENDPOINT, {
+    method:'POST', headers, credentials:'same-origin', body:multipart ? body : JSON.stringify(body)
+  });
+  const result = await response.json().catch(() => null);
+  if (response.status === 401) {
+    handleArchiveAiUnauthorized();
+    throw new Error('AI 登录已过期，请到设置页重新登录');
+  }
+  if (!response.ok || !result) throw new Error(result?.message || result?.error || '站点 AI 服务暂不可用');
+  return result;
 }
 
 export async function analyzeTextWithDeepSeek(accessCode, prompt) {
@@ -108,33 +146,19 @@ export async function synthesizeEventForRetrieval(accessCode, event, analyses = 
   return analyzeTextWithDeepSeek(accessCode, prompt);
 }
 
-export async function analyzeMediaWithGlm(apiKey, input) {
+export async function analyzeMediaWithGlm(accessCode, input) {
   if (input.mediaType === 'audio') throw new Error('音频必须使用专用语音转写接口');
   const content = [{ type: 'text', text: input.prompt }];
   if (input.dataUrl) content.push({ type: 'image_url', image_url: { url: input.dataUrl } });
-  const data = await requestJson(GLM_ENDPOINT, apiKey, {
-    model: 'glm-5v-turbo',
-    messages: [{ role: 'user', content }],
-    temperature: 0.1
-  });
+  const data = await requestArchiveAi(accessCode, { action:'vision', body:{ messages:[{ role:'user', content }], temperature:0.1 } });
   return data.choices?.[0]?.message?.content || '';
 }
 
-export async function transcribeAudioWithGlm(apiKey, audioBlob, filename = 'experience-recording.wav') {
-  if (!apiKey) throw new Error('缺少 GLM API Key');
+export async function transcribeAudioWithGlm(accessCode, audioBlob, filename = 'experience-recording.wav') {
   const form = new FormData();
-  form.append('model', 'glm-asr-2512');
+  form.append('action', 'transcription');
   form.append('file', audioBlob, filename);
-  const response = await fetch(GLM_TRANSCRIPTION_ENDPOINT, {
-    method: 'POST',
-    headers: { Authorization: 'Bearer ' + apiKey },
-    body: form
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error('语音转写请求失败（' + response.status + '）：' + detail.slice(0, 240));
-  }
-  const data = await response.json();
+  const data = await requestArchiveAi(accessCode, form);
   const transcript = data.text || data.result || data.transcript || data.choices?.[0]?.message?.content;
   if (!transcript) throw new Error('接口没有返回转写文字');
   return transcript;
@@ -159,6 +183,16 @@ function wavSegment(source, dataStart, dataEnd, format) {
   view.setUint32(40, payload.byteLength, true);
   new Uint8Array(buffer, 44).set(new Uint8Array(payload));
   return new Blob([buffer], { type: 'audio/wav' });
+}
+
+
+export async function extractDocumentWithGlm(accessCode, file) {
+  const form = new FormData();
+  form.append('action', 'document');
+  form.append('file', file, file.name);
+  const data = await requestArchiveAi(accessCode, form);
+  if (typeof data.text !== 'string' || !data.text.trim()) throw new Error('接口没有返回文档正文');
+  return data.text;
 }
 
 export async function transcribeAudioSequentially(apiKey, wavBlob, options = {}) {
