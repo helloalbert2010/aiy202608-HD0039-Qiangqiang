@@ -1,4 +1,4 @@
-import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
+import { analyzeMediaWithGlm, analyzeTextWithDeepSeek, chatWithDeepSeek, extractDocumentWithGlm, loginArchiveAi, logoutArchiveAi, synthesizeEventForRetrieval, transcribeAudioSequentially } from './ai-client.js';
 import {
   applyCloudCollectionPatch,
   isCloudConfigured,
@@ -264,19 +264,28 @@ async function migrateClusteredNotes() {
   await saveNotes(notes); localStorage.setItem(NOTES_SPREAD_MIGRATION_KEY, JSON.stringify({ completedAt:new Date().toISOString(), changed:cluster.length, sourceDate:clusterDate }));
 }
 function getSettings() {
-  try { return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || { categories:[], deepseek:'', glm:'' }; } catch (e) { return { categories:[], deepseek:'', glm:'' }; }
+  var settings;
+  try { settings = JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {}; } catch (e) { settings = {}; }
+  if (Object.prototype.hasOwnProperty.call(settings, 'deepseek') || Object.prototype.hasOwnProperty.call(settings, 'glm')) {
+    delete settings.deepseek;
+    delete settings.glm;
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  }
+  return settings;
 }
 const AI_ACCESS_KEY = 'ji-ai-access-code-v1';
-const ENV_GLM_KEY = String(import.meta.env.VITE_GLM_API_KEY || '').trim();
+const AI_AUTH_EXPIRY_KEY = 'ji-ai-auth-expiry-v1';
 
 function getAiAccessCode() {
+  var expiry = Number(localStorage.getItem(AI_AUTH_EXPIRY_KEY));
+  if (Number.isFinite(expiry) && expiry > Date.now()) return 'session';
+  if (localStorage.getItem(AI_AUTH_EXPIRY_KEY)) localStorage.removeItem(AI_AUTH_EXPIRY_KEY);
   return sessionStorage.getItem(AI_ACCESS_KEY) || '';
 }
 function getAiKeys() {
-  var settings = getSettings();
   return {
     deepseek:getAiAccessCode(),
-    glm:ENV_GLM_KEY || String(settings.glm || '').trim()
+    glm:getAiAccessCode()
   };
 }
 function saveSettings(settings) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
@@ -470,7 +479,7 @@ function setupNoteVoice(button, status, target) {
       recorder.onstop = async function () {
         clearInterval(clock); clearTimeout(limitTimer); activeStream.getTracks().forEach(function (track) { track.stop(); }); stream = null; button.classList.remove('recording'); button.setAttribute('aria-label', '语音转文字'); button.setAttribute('aria-pressed', 'false'); transcribing = true; button.disabled = true;
         var aiKeys = getAiKeys();
-        if (!aiKeys.glm) { status.textContent = '请先在设置中填写 GLM Key'; showToast('录音已完成，配置 GLM Key 后可转成文字'); transcribing = false; button.disabled = false; return; }
+        if (!aiKeys.glm) { status.textContent = '请先在设置中填写站点 AI 访问码'; showToast('录音已完成，配置站点 AI 访问码 后可转成文字'); transcribing = false; button.disabled = false; return; }
         try {
           status.textContent = '正在转成文字…';
           var blob = new Blob(activeChunks, { type:activeRecorder.mimeType || 'audio/webm' });
@@ -532,7 +541,20 @@ function initRecord() {
   dateInput.addEventListener('change', function () { dateInput.dataset.userChanged = 'true'; });
   descriptionBox.addEventListener('blur', function () { if (dateInput.dataset.userChanged === 'true') return; var inferred = explicitDateFromText(descriptionBox.value, new Date()); if (inferred) { dateInput.value = inferred.date; dateInput.dataset.textEvidence = inferred.evidence; showToast('已根据“' + inferred.evidence + '”调整活动时间'); } });
   var documentInput = document.getElementById('document-input'); var photoInput = document.getElementById('photo-input');
-  documentInput.addEventListener('change', function () { fileList(documentInput, document.getElementById('document-list')); });
+  var documentList = document.getElementById('document-list');
+  var documentConsent = document.createElement('label');
+  var extractOption = document.createElement('input');
+  extractOption.type = 'checkbox';
+  extractOption.id = 'extract-documents';
+  documentConsent.append(extractOption, ' 将文档交给 GLM 提取正文，再由 DeepSeek 整理摘要（单个文档最多 3.9 MB）');
+  documentConsent.className = 'api-help';
+  documentConsent.hidden = true;
+  documentList.after(documentConsent);
+  documentInput.addEventListener('change', function () {
+    fileList(documentInput, documentList);
+    extractOption.checked = false;
+    documentConsent.hidden = !documentInput.files.length || !getAiAccessCode();
+  });
   photoInput.addEventListener('change', function () { fileList(photoInput, document.getElementById('photo-list')); });
   document.getElementById('add-category').addEventListener('click', async function () { var name = window.prompt('创建一个新的活动分类'); if (name && name.trim()) { var settings = getSettings(); settings.categories = (settings.categories || []).concat(name.trim()).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(settings); fillCategories(category); category.value = name.trim(); showToast('已添加自定义分类'); } catch (error) { showToast(error.message); } } });
   var voiceButton = document.getElementById('voice-button'); var voiceStatus = document.getElementById('voice-status'); var captureField = voiceButton.closest('.capture-field'); var voiceLabel = voiceButton.querySelector('span'); var recorder; var voiceChunks = []; var voiceLimitTimer; var voiceClock;
@@ -542,7 +564,7 @@ function initRecord() {
     try {
       var stream = await navigator.mediaDevices.getUserMedia({ audio:true }); voiceChunks = []; recorder = new MediaRecorder(stream); var startedAt = Date.now();
       recorder.ondataavailable = function (event) { if (event.data.size) voiceChunks.push(event.data); };
-      recorder.onstop = async function () { clearTimeout(voiceLimitTimer); clearInterval(voiceClock); stream.getTracks().forEach(function (track) { track.stop(); }); voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceButton.setAttribute('aria-label', '开始录音'); var aiKeys = getAiKeys(); if (!aiKeys.glm) { voiceStatus.textContent = '录音已完成 · 请先在设置中填入 GLM Key 以识别'; return; } try { voiceStatus.textContent = '正在转换录音…'; var blob = new Blob(voiceChunks, { type:recorder.mimeType || 'audio/webm' }); var wavBlob = await audioBlobToWav(blob); var transcript = await transcribeAudioSequentially(aiKeys.glm, wavBlob, { onProgress:function (index, total) { voiceStatus.textContent = total > 1 ? '正在按顺序识别第 ' + index + ' / ' + total + ' 段…' : '正在识别录音…'; } }); descriptionBox.value = [descriptionBox.value, transcript].filter(Boolean).join('\n'); voiceStatus.textContent = '识别完成 · 已按原顺序加入文字'; descriptionBox.dispatchEvent(new Event('blur')); } catch (error) { voiceStatus.textContent = '识别失败：' + error.message; } };
+      recorder.onstop = async function () { clearTimeout(voiceLimitTimer); clearInterval(voiceClock); stream.getTracks().forEach(function (track) { track.stop(); }); voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceButton.setAttribute('aria-label', '开始录音'); var aiKeys = getAiKeys(); if (!aiKeys.glm) { voiceStatus.textContent = '录音已完成 · 请先在设置中填入站点 AI 访问码 以识别'; return; } try { voiceStatus.textContent = '正在转换录音…'; var blob = new Blob(voiceChunks, { type:recorder.mimeType || 'audio/webm' }); var wavBlob = await audioBlobToWav(blob); var transcript = await transcribeAudioSequentially(aiKeys.glm, wavBlob, { onProgress:function (index, total) { voiceStatus.textContent = total > 1 ? '正在按顺序识别第 ' + index + ' / ' + total + ' 段…' : '正在识别录音…'; } }); descriptionBox.value = [descriptionBox.value, transcript].filter(Boolean).join('\n'); voiceStatus.textContent = '识别完成 · 已按原顺序加入文字'; descriptionBox.dispatchEvent(new Event('blur')); } catch (error) { voiceStatus.textContent = '识别失败：' + error.message; } };
       recorder.start(1000); voiceButton.classList.add('recording'); captureField.classList.add('is-recording'); voiceLabel.textContent = '停止并识别'; voiceButton.setAttribute('aria-label', '停止录音并识别'); voiceStatus.textContent = '正在录音 · 00:00 / 10:00'; voiceClock = setInterval(function () { var seconds = Math.floor((Date.now() - startedAt) / 1000); var min = String(Math.floor(seconds / 60)).padStart(2,'0'); var sec = String(seconds % 60).padStart(2,'0'); voiceStatus.textContent = '正在录音 · ' + min + ':' + sec + ' / 10:00'; }, 1000); voiceLimitTimer = setTimeout(function () { if (recorder.state === 'recording') recorder.stop(); }, 600000);
     } catch (error) { voiceButton.classList.remove('recording'); captureField.classList.remove('is-recording'); voiceLabel.textContent = '开始语音记录'; voiceStatus.textContent = '无法使用麦克风，请检查浏览器权限'; }
   });
@@ -563,6 +585,28 @@ async function audioBlobToWav(blob) {
 }
 function writeWavString(view, offset, value) { for (var i = 0; i < value.length; i += 1) view.setUint8(offset + i, value.charCodeAt(i)); }
 function fileToDataUrl(file) { return new Promise(function (resolve, reject) { var reader = new FileReader(); reader.onload = function () { resolve(reader.result); }; reader.onerror = function () { reject(reader.error); }; reader.readAsDataURL(file); }); }
+async function imageForAnalysis(file) {
+  // Resize only the model input. The original file is kept for the archive.
+  if (/^image\/(?:jpeg|png|webp)$/.test(file.type) && file.size <= 2_600_000) {
+    return fileToDataUrl(file);
+  }
+  var image = await createImageBitmap(file);
+  try {
+    var canvas = document.createElement('canvas');
+    for (var edge of [1800, 1300, 900]) {
+      var scale = Math.min(1, edge / Math.max(image.width, image.height));
+      canvas.width = Math.max(1, Math.round(image.width * scale));
+      canvas.height = Math.max(1, Math.round(image.height * scale));
+      var context = canvas.getContext('2d', { alpha:false });
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      var uri = canvas.toDataURL('image/jpeg', 0.84);
+      if (uri.length < 3_500_000 && uri.startsWith('data:image/jpeg;')) return uri;
+    }
+    throw new Error('照片压缩后仍超过分析大小限制');
+  } finally { image.close(); }
+}
 function parseModelJson(raw) { var value = String(raw || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim(); return JSON.parse(value); }
 function localRetrievalSummary(description, photoInsights) {
   var source = String(description || '').trim();
@@ -582,24 +626,50 @@ async function generateEventSynthesis(input) {
   } else if (input.description) analyses.push({ type:'text', result:input.description });
   if (aiKeys.glm) {
     for (var photoIndex = 0; photoIndex < input.photos.length; photoIndex += 1) {
-      try { var dataUrl = await fileToDataUrl(input.photos[photoIndex]); var photoResult = await analyzeMediaWithGlm(aiKeys.glm, { prompt:'只描述这张活动照片中可见的事实：场景、人物、物品、文字和动作。不要推断身份、品牌或事件结果；不确定内容要明确说明。', dataUrl:dataUrl }); photoInsights.push(photoResult); analyses.push({ type:'photo', name:input.photos[photoIndex].name, result:photoResult }); } catch (error) { analyses.push({ type:'photo', name:input.photos[photoIndex].name, warning:'照片分析失败：' + error.message }); }
+      try { var dataUrl = await imageForAnalysis(input.photos[photoIndex]); var photoResult = await analyzeMediaWithGlm(aiKeys.glm, { prompt:'只描述这张活动照片中可见的事实：场景、人物、物品、文字和动作。不要推断身份、品牌或事件结果；不确定内容要明确说明。', dataUrl:dataUrl }); photoInsights.push(photoResult); analyses.push({ type:'photo', name:input.photos[photoIndex].name, result:photoResult }); } catch (error) { analyses.push({ type:'photo', name:input.photos[photoIndex].name, warning:'照片分析失败：' + error.message }); }
     }
   }
-  input.documents.forEach(function (document) { analyses.push({ type:'document', name:document.name, note:'文件已保存，当前摘要仅使用文件名作为检索线索' }); });
-  var fallbackDescription = localRetrievalSummary(input.description, photoInsights); var fallback = { title:input.title || fallbackDescription.replace(/[。！？].*$/, '').slice(0, 28) || '一段新的经历', category:input.category || inferCategoryFromText(input.description), date:input.date || localDateKey(new Date()), aiDescription:fallbackDescription, keywords:[], uncertainties:[] };
+  var excerptBudget = 40_000;
+  var documentExcerpts = [];
+  for (var file of input.documents) {
+    if (!input.extractDocuments || !aiKeys.glm) {
+      analyses.push({ type:'document', name:file.name, note:'当前摘要仅使用文件名作为检索线索' });
+      continue;
+    }
+    try {
+      if (!(file instanceof File) || !file.size) throw new Error('文档为空或无法读取');
+      if (!/\.(?:pdf|docx?)$/i.test(file.name)) throw new Error('仅支持 PDF、DOC 或 DOCX');
+      if (file.size > 3_900_000) throw new Error('文档超过 3.9 MB，仅保留原件和文件名');
+      if (excerptBudget <= 0) throw new Error('本次文档正文已达摘要容量上限');
+      var text = await extractDocumentWithGlm(aiKeys.glm, file);
+      var excerpt = text.slice(0, Math.min(10_000, excerptBudget));
+      excerptBudget -= excerpt.length;
+      documentExcerpts.push(file.name + '：' + excerpt.replace(/\s+/g, ' ').slice(0, 200));
+      analyses.push({ type:'document', name:file.name, result:excerpt });
+    } catch (error) {
+      analyses.push({ type:'document', name:file.name, warning:'文档正文读取失败：' + error.message });
+    }
+  }
+  var mediaWarnings = analyses.filter(function (item) { return item.warning && item.name; }).map(function (item) {
+    return item.name + '：' + item.warning;
+  });
+  if (mediaWarnings.length) showToast(mediaWarnings[0]);
+  var sourceText = input.description || documentExcerpts.join('；');
+  var fallbackDescription = localRetrievalSummary(sourceText, photoInsights); var fallback = { title:input.title || fallbackDescription.replace(/[。！？].*$/, '').slice(0, 28) || '一段新的经历', category:input.category || inferCategoryFromText(sourceText), date:input.date || localDateKey(new Date()), aiDescription:fallbackDescription, keywords:[], uncertainties:mediaWarnings };
   if (!aiKeys.deepseek) return fallback;
   try {
-    var raw = await synthesizeEventForRetrieval(aiKeys.deepseek, { title:input.title, category:input.category, date:input.date, dateSource:input.dateSource, description:input.description, categories:allCategories() }, analyses); var parsed = parseModelJson(raw); var allowedCategories = allCategories(); return { title:String(parsed.title || fallback.title).trim(), category:allowedCategories.indexOf(parsed.category) >= 0 ? parsed.category : fallback.category, date:input.date, aiDescription:String(parsed.aiDescription || fallback.aiDescription).trim(), keywords:Array.isArray(parsed.keywords) ? parsed.keywords.slice(0,12) : [], uncertainties:Array.isArray(parsed.uncertainties) ? parsed.uncertainties.filter(function (item) { return !/时间|日期/.test(item); }) : fallback.uncertainties };
+    var raw = await synthesizeEventForRetrieval(aiKeys.deepseek, { title:input.title, category:input.category, date:input.date, dateSource:input.dateSource, description:input.description, categories:allCategories() }, analyses); var parsed = parseModelJson(raw); var allowedCategories = allCategories(); return { title:String(parsed.title || fallback.title).trim(), category:allowedCategories.indexOf(parsed.category) >= 0 ? parsed.category : fallback.category, date:input.date, aiDescription:String(parsed.aiDescription || fallback.aiDescription).trim(), keywords:Array.isArray(parsed.keywords) ? parsed.keywords.slice(0,12) : [], uncertainties:Array.isArray(parsed.uncertainties) ? parsed.uncertainties.filter(function (item) { return !/时间|日期/.test(item); }).concat(mediaWarnings) : fallback.uncertainties };
   } catch (error) { showToast('AI 摘要生成失败，已保存事实型本地摘要'); return fallback; }
 }
 function submitRecord() {
   var title = document.getElementById('event-title').value.trim(); var category = document.getElementById('event-category').value; var dateField = document.getElementById('event-date'); var description = document.getElementById('event-description').value.trim(); var inferredDate = explicitDateFromText(description, new Date()); if (dateField.dataset.userChanged !== 'true' && inferredDate) { dateField.value = inferredDate.date; dateField.dataset.textEvidence = inferredDate.evidence; } var date = dateField.value || localDateKey(new Date()); var dateSource = dateField.dataset.userChanged === 'true' ? 'manual' : dateField.dataset.textEvidence ? 'text' : 'default-today'; var docs = Array.from(document.getElementById('document-input').files || []); var photos = Array.from(document.getElementById('photo-input').files || []);
   if (!description && !docs.length && !photos.length) { showToast('请至少添加一份文件、一张照片或一段文字描述'); document.getElementById('event-description').focus(); return; }
+  var extractDocuments = Boolean(document.getElementById('extract-documents')?.checked);
   document.getElementById('form-content').style.display = 'none'; document.getElementById('analysis-progress').classList.add('show');
   var progress = Array.from(document.querySelectorAll('.progress-step')); progress.forEach(function (step) { step.className = 'progress-step'; });
   var current = 0;
   function advance() { if (current > 0) { progress[current - 1].classList.remove('running'); progress[current - 1].classList.add('done'); progress[current - 1].querySelector('.step-status').textContent = '✓'; } if (current < progress.length) { progress[current].classList.add('running'); current += 1; setTimeout(advance, 670); } else { finish(); } }
-  async function finish() { var lastStep = progress[progress.length - 1]; lastStep.classList.remove('done'); lastStep.classList.add('running'); lastStep.querySelector('.step-status').textContent = '…'; try { var synthesis = await generateEventSynthesis({ title:title, category:category, date:date, dateSource:dateSource, description:description, documents:docs, photos:photos }); var storedDocs = await Promise.all(docs.map(storeMedia)); var storedPhotos = await Promise.all(photos.map(storeMedia)); var record = { id:'r-' + Date.now(), title:synthesis.title, category:synthesis.category, date:synthesis.date, description:description || '已上传资料，等待补充文字描述。', aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties, files:storedDocs, photos:storedPhotos, createdAt:new Date().toISOString(), needsDate:false }; var records = getRecords(); records.unshift(record); await saveRecords(records); lastStep.classList.remove('running'); lastStep.classList.add('done'); lastStep.querySelector('.step-status').textContent = '✓'; document.getElementById('success-note').textContent = dateSource === 'text' ? '已根据文字线索确定日期，并生成标题、分类与事实摘要。' : '标题、分类与事实摘要已经生成。'; document.getElementById('success-panel').classList.add('show'); document.getElementById('view-created').href = '/detail?id=' + encodeURIComponent(record.id); } catch (error) { lastStep.classList.remove('running'); document.getElementById('success-note').textContent = '记录创建失败：' + error.message; document.getElementById('success-panel').classList.add('show'); } }
+  async function finish() { var lastStep = progress[progress.length - 1]; lastStep.classList.remove('done'); lastStep.classList.add('running'); lastStep.querySelector('.step-status').textContent = '…'; try { var synthesis = await generateEventSynthesis({ title:title, category:category, date:date, dateSource:dateSource, description:description, documents:docs, extractDocuments:extractDocuments, photos:photos }); var storedDocs = await Promise.all(docs.map(storeMedia)); var storedPhotos = await Promise.all(photos.map(storeMedia)); var record = { id:'r-' + Date.now(), title:synthesis.title, category:synthesis.category, date:synthesis.date, description:description || '已上传资料，等待补充文字描述。', aiDescription:synthesis.aiDescription, keywords:synthesis.keywords, uncertainties:synthesis.uncertainties, files:storedDocs, photos:storedPhotos, createdAt:new Date().toISOString(), needsDate:false }; var records = getRecords(); records.unshift(record); await saveRecords(records); lastStep.classList.remove('running'); lastStep.classList.add('done'); lastStep.querySelector('.step-status').textContent = '✓'; document.getElementById('success-note').textContent = dateSource === 'text' ? '已根据文字线索确定日期，并生成标题、分类与事实摘要。' : '标题、分类与事实摘要已经生成。'; document.getElementById('success-panel').classList.add('show'); document.getElementById('view-created').href = '/detail?id=' + encodeURIComponent(record.id); } catch (error) { lastStep.classList.remove('running'); document.getElementById('success-note').textContent = '记录创建失败：' + error.message; document.getElementById('success-panel').classList.add('show'); } }
   advance();
 }
 
@@ -929,40 +999,54 @@ async function updateAttachments(recordId, field, uploads) { if (!uploads.length
 async function removeAttachment(recordId, field, attachmentIndex) { var records = getRecords(); var index = records.findIndex(function (r) { return r.id === recordId; }); var removed = records[index][field][attachmentIndex]; if (removed && typeof removed === 'object') await deleteMedia(removed.id); records[index][field].splice(attachmentIndex, 1); await saveRecords(records); showToast('附件已删除'); setTimeout(function () { location.reload(); }, 350); }
 
 function initSettings() {
-  var settings = getSettings();
   var accessInput = document.getElementById('archive-ai-access-code');
-  var glmInput = document.getElementById('glm-key');
-  accessInput.value = getAiAccessCode();
-  glmInput.value = ENV_GLM_KEY ? '' : settings.glm || '';
-  glmInput.disabled = Boolean(ENV_GLM_KEY);
-  if (ENV_GLM_KEY) glmInput.placeholder = '已由环境配置';
+  var saveButton = document.querySelector('#settings-form button[type="submit"]');
+  var logoutButton = document.getElementById('logout-ai');
+  function syncAuthUi() {
+    var token = getAiAccessCode();
+    var authenticated = token === 'session';
+    accessInput.value = authenticated ? '' : token;
+    accessInput.hidden = authenticated;
+    accessInput.previousElementSibling.hidden = authenticated;
+    if (accessInput.nextElementSibling) accessInput.nextElementSibling.hidden = authenticated;
+    saveButton.hidden = authenticated;
+    logoutButton.hidden = !authenticated;
+    updateApiStatus();
+  }
   updateCategoryList();
-  updateApiStatus();
-  document.getElementById('settings-form').addEventListener('submit', function (event) {
+  syncAuthUi();
+  document.getElementById('settings-form').addEventListener('submit', async function (event) {
     event.preventDefault();
     var code = accessInput.value.trim();
-    if (code && !/^[!-~]{32,128}$/.test(code)) {
-      showToast('请输入站点分配的 AI 访问码');
-      return;
-    }
-    if (code) sessionStorage.setItem(AI_ACCESS_KEY, code);
-    else sessionStorage.removeItem(AI_ACCESS_KEY);
-    var current = getSettings();
-    delete current.deepseek;
-    if (!ENV_GLM_KEY) current.glm = glmInput.value.trim();
-    saveSettings(current);
-    updateApiStatus();
-    showToast('AI 设置已保存');
+    try {
+      await loginArchiveAi(code);
+      syncAuthUi();
+      showToast('AI 已登录，访问码不会保存在浏览器');
+    } catch (error) { showToast(error.message); }
   });
+  logoutButton.addEventListener('click', async function () {
+    logoutButton.disabled = true;
+    try {
+      await logoutArchiveAi();
+      syncAuthUi();
+      showToast('AI 已退出登录');
+    } catch (error) {
+      localStorage.removeItem(AI_AUTH_EXPIRY_KEY);
+      sessionStorage.removeItem(AI_ACCESS_KEY);
+      syncAuthUi();
+      showToast(error.message);
+    } finally { logoutButton.disabled = false; }
+  });
+  window.addEventListener('archive-ai-auth-expired', syncAuthUi);
   document.getElementById('category-form').addEventListener('submit', async function (e) { e.preventDefault(); var input = document.getElementById('custom-category'); var value = input.value.trim(); if (!value) return; var next = getSettings(); next.categories = (next.categories || []).concat(value).filter(function (v,i,a) { return a.indexOf(v) === i; }); try { await saveCustomCategories(next); input.value = ''; updateCategoryList(); showToast('自定义分类已添加'); } catch (error) { showToast(error.message); } });
 }
 function updateApiStatus() {
-  var keys = getAiKeys();
   var status = document.getElementById('api-status');
-  status.classList.toggle('ready', Boolean(keys.deepseek || keys.glm));
-  status.querySelector('.api-status-text').textContent = keys.deepseek
-    ? 'DeepSeek 访问码已保存在当前标签页'
-    : '填写站点 AI 访问码以启用 DeepSeek';
+  var ready = getAiAccessCode() === 'session';
+  status.classList.toggle('ready', ready);
+  status.querySelector('.api-status-text').textContent = ready
+    ? 'AI 已登录，DeepSeek 和 GLM 使用服务端密钥'
+    : '输入站点 AI 访问码后登录';
 }
 function updateCategoryList() { var list = document.getElementById('custom-category-list'); if (list) list.innerHTML = (getSettings().categories || []).map(function (c) { return '<span class="custom-category">' + esc(c) + '</span>'; }).join('') || '<span class="help-text">还没有自定义分类</span>'; }
 
