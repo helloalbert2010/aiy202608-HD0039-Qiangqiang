@@ -10,15 +10,31 @@
   </head>
   <body data-page="chat">
     <div class="app-shell"><aside class="sidebar" id="sidebar"></aside><div class="content"><header class="topbar" id="topbar"></header><main class="chat-main">
+      <div class="chat-history-shade" id="chat-history-shade" hidden></div>
+      <aside class="chat-history" id="chat-history" aria-label="历史对话" hidden>
+        <div class="chat-history-head">
+          <h2>历史对话</h2>
+          <button class="history-tool" id="hide-history" type="button" title="收起历史对话" aria-label="收起历史对话"><i data-lucide="panel-left-close"></i></button>
+        </div>
+        <button class="chat-new" id="new-chat" type="button"><i data-lucide="square-pen"></i>新对话</button>
+        <label class="chat-history-search"><i data-lucide="search" aria-hidden="true"></i><input id="chat-history-search" type="search" placeholder="搜索聊天记录" aria-label="搜索聊天记录" /></label>
+        <nav class="chat-history-list" id="chat-history-list" aria-label="聊天记录"></nav>
+        <div class="chat-history-foot"><i data-lucide="hard-drive"></i><span id="chat-storage-note">仅保存在此浏览器</span></div>
+      </aside>
       <section class="chat-workspace" id="chat-workspace">
-        <button class="chat-clear" id="clear-chat" type="button"><i data-lucide="rotate-ccw"></i><span>清空对话</span></button>
+        <div class="chat-toolbar">
+          <button class="history-tool" id="show-history" type="button" title="历史对话" aria-label="历史对话" aria-expanded="false" aria-controls="chat-history"><i data-lucide="panel-left-open"></i></button>
+          <strong id="chat-title"></strong>
+          <button class="history-tool" type="button" id="current-chat-menu" title="管理当前对话" aria-label="管理当前对话" aria-expanded="false" aria-controls="chat-actions" hidden><i data-lucide="ellipsis"></i></button>
+          <button class="history-tool" id="toolbar-new-chat" type="button" title="新对话" aria-label="新对话"><i data-lucide="square-pen"></i></button>
+        </div>
         <div class="chat-intro" id="chat-intro">
           <div class="chat-intro-mark" aria-hidden="true"><span class="brand-mark"></span></div>
           <h1>与 AI 开始对话</h1>
-          <p>试试问“最近有哪些值得写进简历的经历？”对话会将部分共享经历和随手记提供给 AI，请只使用脱敏示例。</p>
+          <p>可以先聊聊最近的想法；当你需要回顾、筛选或改写经历时，我会再调用经历库与随手记。</p>
         </div>
         <div class="messages" id="messages" aria-live="polite"></div>
-        <form class="chat-input" id="chat-form">
+        <form class="chat-input" id="chat-form" inert>
           <div class="chat-composer-copy">
             <div class="chat-references" id="chat-references" aria-label="正在追问的事件" hidden></div>
             <textarea id="chat-input" rows="1" maxlength="4000" placeholder="和我聊聊，或告诉我你想找什么" aria-label="对话内容"></textarea>
@@ -28,6 +44,19 @@
           <button class="send-btn" type="submit" title="发送" aria-label="发送"><i data-lucide="arrow-up"></i></button>
         </form>
       </section>
+      <div class="chat-actions" id="chat-actions" role="group" aria-label="管理对话" hidden>
+        <button type="button" data-action="pin"><i data-lucide="pin"></i><span>置顶</span></button>
+        <button type="button" data-action="rename"><i data-lucide="pencil"></i>重命名</button>
+        <button type="button" class="danger" data-action="delete" id="clear-chat"><i data-lucide="trash-2"></i>删除对话</button>
+      </div>
+      <dialog class="history-dialog" id="history-dialog" aria-labelledby="history-dialog-title">
+        <form id="history-edit">
+          <h2 id="history-dialog-title"></h2>
+          <p id="history-delete-note"></p>
+          <input type="text" id="history-name" aria-label="对话名称" maxlength="80" autocomplete="off" />
+          <div><button class="btn btn-secondary" type="button" id="history-cancel">取消</button><button class="btn btn-primary" type="submit" id="history-confirm"></button></div>
+        </form>
+      </dialog>
     </main></div></div>
     <div id="global-modals"></div><div class="toast" id="toast"></div><script type="module" src="/app.js"></script>
   </body>
